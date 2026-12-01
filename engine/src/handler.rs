@@ -1,4 +1,4 @@
-//! The session:// handler: listings, rendered leaves, host files and jq.
+//! The sessions:// handler: listings, rendered leaves, host files and jq.
 //! Directory routes list (readDirectory, so grep and glob walk the tree);
 //! leaves render in memory per request; file-backed leaves (raw.jsonl,
 //! artifacts, local files) answer `locate` with the host file.
@@ -26,7 +26,7 @@ const TIME_KEYS: &[&str] = &["since", "until"];
 struct Located {
 	session: SessionRef,
 	file: PathBuf,
-	/// `session://<sid>` or `…/agents/<id>`.
+	/// `sessions://<sid>` or `…/agents/<id>`.
 	base: String,
 	root: String,
 }
@@ -93,7 +93,7 @@ fn search_params(url: &UrlParts) -> Vec<(String, String)> {
 fn check_keys(url: &UrlParts, allowed: &[&[&str]]) -> Result<()> {
 	for (key, _) in search_params(url) {
 		if !allowed.iter().any(|table| table.contains(&key.as_str())) {
-			return Err(EngineError::bad_request(format!("session:// does not accept ?{key}= on {}", bare_href(url))));
+			return Err(EngineError::bad_request(format!("sessions:// does not accept ?{key}= on {}", bare_href(url))));
 		}
 	}
 	Ok(())
@@ -166,7 +166,7 @@ fn window_spec(url: &UrlParts) -> Result<Option<WindowSpec>> {
 
 fn locate_at(at: &SessionPath, context: &Context) -> Result<Located> {
 	let session = routes::locate_session(&at.locator, context)?;
-	let root = format!("session://{}", session.sid);
+	let root = format!("sessions://{}", session.sid);
 	if at.agent.is_empty() {
 		let file = session.file.clone();
 		return Ok(Located { session, file, base: root.clone(), root });
@@ -377,7 +377,7 @@ pub fn resolve(url: &UrlParts, skip_directory_listing: bool, context: &Context) 
 	check_keys(url, allowed_keys(&target.route))?;
 	if !target.path_types.is_empty() && !takes_type(&target.route) {
 		return Err(EngineError::bad_request(format!(
-			"session://type/<filter>/ applies to timeline and events.jsonl (and the directories above them), not {}",
+			"sessions://type/<filter>/ applies to timeline and events.jsonl (and the directories above them), not {}",
 			url.href
 		)));
 	}
@@ -418,7 +418,7 @@ mod tests {
 	use super::*;
 
 	fn url(href: &str) -> UrlParts {
-		let rest = href.strip_prefix("session://").unwrap();
+		let rest = href.strip_prefix("sessions://").unwrap();
 		let (before, search) = rest.split_once('?').map_or((rest, String::new()), |(b, q)| (b, format!("?{q}")));
 		let (host, path) = before.split_once('/').map_or((before, ""), |(h, p)| (h, p));
 		UrlParts { href: href.to_owned(), host: host.to_owned(), pathname: format!("/{path}"), search }
@@ -426,26 +426,26 @@ mod tests {
 
 	#[test]
 	fn query_keys_are_checked_per_route() {
-		let timeline = url("session://01ab/timeline?type=say&q=.");
+		let timeline = url("sessions://01ab/timeline?type=say&q=.");
 		let error = check_keys(&timeline, allowed_keys(&target_of(&timeline).unwrap().route)).unwrap_err();
-		assert_eq!(error.message, "session:// does not accept ?q= on session://01ab/timeline");
-		let events = url("session://01ab/events.jsonl?q=.&since=2h&type=say");
+		assert_eq!(error.message, "sessions:// does not accept ?q= on sessions://01ab/timeline");
+		let events = url("sessions://01ab/events.jsonl?q=.&since=2h&type=say");
 		assert!(check_keys(&events, allowed_keys(&target_of(&events).unwrap().route)).is_ok());
 	}
 
 	#[test]
 	fn search_params_decode_as_forms() {
 		assert_eq!(
-			search_params(&url("session://x/timeline?type=a+b&type=c%2Cd&&bad=%zz")),
+			search_params(&url("sessions://x/timeline?type=a+b&type=c%2Cd&&bad=%zz")),
 			vec![("type".into(), "a b".into()), ("type".into(), "c,d".into()), ("bad".into(), "%zz".into())]
 		);
 	}
 
 	#[test]
 	fn repeated_window_bound_is_refused() {
-		let error = window_spec(&url("session://x/timeline?since=1h&since=2h")).unwrap_err();
+		let error = window_spec(&url("sessions://x/timeline?since=1h&since=2h")).unwrap_err();
 		assert_eq!(error.message, "Give since= once; a time window has one start and one end.");
-		let error = window_spec(&url("session://x/timeline?until=%E0")).unwrap_err();
+		let error = window_spec(&url("sessions://x/timeline?until=%E0")).unwrap_err();
 		assert_eq!(error.kind, ErrorKind::BadRequest);
 	}
 }

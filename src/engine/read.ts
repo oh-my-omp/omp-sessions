@@ -1,4 +1,4 @@
-// Read processes (decision §2): every `session://` resolve, readDirectory and
+// Read processes (decision §2): every `sessions://` resolve, readDirectory and
 // locate, and every `agents` and `events` call, runs one engine process. Its
 // start anchor is the call; its end anchor is the response read with the
 // process exited. The shell writes one request frame, closes stdin and reads

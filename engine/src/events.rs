@@ -580,10 +580,10 @@ static AGENT_REF: LazyLock<Regex> =
 static LOCAL_REF: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r#"(?-u:\b)local://([^\s\x{FEFF})\]`'"<>]+)"#).expect("static regex"));
 
-/// Rewrites references to the owning session's resources into session:// URLs.
+/// Rewrites references to the owning session's resources into sessions:// URLs.
 pub fn rewrite_refs(text: &str, sid: &str) -> String {
 	let rewritten = ARTIFACT_REF.replace_all(text, |m: &regex::Captures<'_>| {
-		format!("session://{sid}/artifacts/{}", &m[1])
+		format!("sessions://{sid}/artifacts/{}", &m[1])
 	});
 	let rewritten = AGENT_REF.replace_all(&rewritten, |m: &regex::Captures<'_>| {
 		let id = &m[1];
@@ -594,10 +594,10 @@ pub fn rewrite_refs(text: &str, sid: &str) -> String {
 		{
 			return m[0].to_string();
 		}
-		format!("session://{sid}/agents/{id}")
+		format!("sessions://{sid}/agents/{id}")
 	});
 	LOCAL_REF
-		.replace_all(&rewritten, |m: &regex::Captures<'_>| format!("session://{sid}/local/{}", &m[1]))
+		.replace_all(&rewritten, |m: &regex::Captures<'_>| format!("sessions://{sid}/local/{}", &m[1]))
 		.into_owned()
 }
 
@@ -1641,13 +1641,13 @@ mod tests {
 	#[test]
 	fn rewrites_session_references() {
 		let out = rewrite_refs("see artifact://12 and agent://worker.1", "s1");
-		assert_eq!(out, "see session://s1/artifacts/12 and session://s1/agents/worker.1");
-		assert_eq!(rewrite_refs("history://a-b", "s1"), "session://s1/agents/a-b");
-		assert_eq!(rewrite_refs("local://notes.md", "s1"), "session://s1/local/notes.md");
+		assert_eq!(out, "see sessions://s1/artifacts/12 and sessions://s1/agents/worker.1");
+		assert_eq!(rewrite_refs("history://a-b", "s1"), "sessions://s1/agents/a-b");
+		assert_eq!(rewrite_refs("local://notes.md", "s1"), "sessions://s1/local/notes.md");
 		// The broadcast id and anything `all`-boundary is left alone; `all.x` is too.
 		assert_eq!(rewrite_refs("agent://all", "s1"), "agent://all");
 		assert_eq!(rewrite_refs("agent://all.x", "s1"), "agent://all.x");
-		assert_eq!(rewrite_refs("agent://all2", "s1"), "session://s1/agents/all2");
+		assert_eq!(rewrite_refs("agent://all2", "s1"), "sessions://s1/agents/all2");
 	}
 
 	#[test]

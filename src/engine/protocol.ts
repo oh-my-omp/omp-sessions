@@ -12,7 +12,7 @@ export type Context = {
  */
 sessionsDir: string, 
 /**
- * The caller's project session directory (`sessionDirForCwd(cwd)`), the target of `session://here/`.
+ * The caller's project session directory (`sessionDirForCwd(cwd)`), the target of `sessions://here/`.
  */
 hereDir: string, 
 /**

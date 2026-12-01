@@ -31,7 +31,7 @@ const COLD_MS: i64 = 24 * 60 * 60 * 1000;
 /// Bytes every entry starts with, then the format version.
 const MAGIC: &[u8; 8] = b"OMPSCACH";
 /// The entry format; an entry of another format is never read.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The cache root of one request.
 pub struct Cache {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { InternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { clearToolTopics, registerToolTopics, resolveToolTopic } from "../omomp-shared/internal-url.ts";
+import { type InternalUrl, InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { clearToolTopics, registerInternalScheme, registerToolTopics, resolveToolTopic } from "../omomp-shared/internal-url.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
 import { routeSpecialRead, SessionUrlHandler } from "../src/handler.ts";
@@ -31,18 +31,28 @@ afterEach(() => {
 	clearToolTopics("omp-sessions");
 });
 
-describe("session:// /agents and /events routing", () => {
-	test("routes session://<sid>/agents and session://here/agents", () => {
-		expect(routeSpecialRead(fakeUrl("session://019a1234/agents"), undefined)).toEqual({
+describe("sessions:// /agents and /events routing", () => {
+	test("registers sessions:// beside omp's built-in session://", () => {
+		const router = InternalUrlRouter.instance();
+		const handler = new SessionUrlHandler(noopLogger);
+		expect(router.isBuiltin("session")).toBe(true);
+		expect(router.isBuiltin("sessions")).toBe(false);
+		expect(registerInternalScheme(router, "omp-sessions", handler)).toEqual({ kind: "registered" });
+		expect(router.getHandler("sessions")).toBe(handler);
+		expect(router.getHandler("session")).not.toBe(handler);
+	});
+
+	test("routes sessions://<sid>/agents and sessions://here/agents", () => {
+		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents"), undefined)).toEqual({
 			op: "agents",
 			sid: "019a1234",
 		});
-		expect(routeSpecialRead(fakeUrl("session://here/agents"), { sessionId: "cur-sid" })).toEqual({
+		expect(routeSpecialRead(fakeUrl("sessions://here/agents"), { sessionId: "cur-sid" })).toEqual({
 			op: "agents",
 			sid: "cur-sid",
 		});
 		expect(
-			routeSpecialRead(fakeUrl("session://here/agents"), {
+			routeSpecialRead(fakeUrl("sessions://here/agents"), {
 				sessionFile: "/tmp/2026-11-22T00-00-00Z_abc-def-123.jsonl",
 			}),
 		).toEqual({
@@ -51,8 +61,8 @@ describe("session:// /agents and /events routing", () => {
 		});
 	});
 
-	test("routes session://<sid>/events and session://here/events with filters and paging", () => {
-		expect(routeSpecialRead(fakeUrl("session://019a1234/events?type=thinking&type=irc&agent=A1&limit=100&offset=20"), undefined)).toEqual({
+	test("routes sessions://<sid>/events and sessions://here/events with filters and paging", () => {
+		expect(routeSpecialRead(fakeUrl("sessions://019a1234/events?type=thinking&type=irc&agent=A1&limit=100&offset=20"), undefined)).toEqual({
 			op: "events",
 			sid: "019a1234",
 			type: "thinking,irc",
@@ -60,7 +70,7 @@ describe("session:// /agents and /events routing", () => {
 			limit: 100,
 			offset: 20,
 		});
-		expect(routeSpecialRead(fakeUrl("session://here/events?limit=50"), { sessionId: "cur-sid" })).toEqual({
+		expect(routeSpecialRead(fakeUrl("sessions://here/events?limit=50"), { sessionId: "cur-sid" })).toEqual({
 			op: "events",
 			sid: "cur-sid",
 			limit: 50,
@@ -68,17 +78,17 @@ describe("session:// /agents and /events routing", () => {
 	});
 
 	test("leaves standard routes and directory walks to the engine", () => {
-		expect(routeSpecialRead(fakeUrl("session://019a1234/timeline"), undefined)).toBeNull();
-		expect(routeSpecialRead(fakeUrl("session://here/2026-11-22/019a1234/timeline"), undefined)).toBeNull();
-		expect(routeSpecialRead(fakeUrl("session://019a1234/agents"), { skipDirectoryListing: true })).toBeNull();
-		expect(routeSpecialRead(fakeUrl("session://019a1234/agents/"), undefined)).toBeNull();
+		expect(routeSpecialRead(fakeUrl("sessions://019a1234/timeline"), undefined)).toBeNull();
+		expect(routeSpecialRead(fakeUrl("sessions://here/2026-11-22/019a1234/timeline"), undefined)).toBeNull();
+		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents"), { skipDirectoryListing: true })).toBeNull();
+		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents/"), undefined)).toBeNull();
 	});
 
 	test("rejects invalid /agents and /events query parameters or missing active sessionId", () => {
-		expect(() => routeSpecialRead(fakeUrl("session://here/agents"), {})).toThrow(/sessionId/);
-		expect(() => routeSpecialRead(fakeUrl("session://019a1234/agents?limit=10"), undefined)).toThrow(/query/);
-		expect(() => routeSpecialRead(fakeUrl("session://019a1234/events?bad=1"), undefined)).toThrow(/unknown query parameter/);
-		expect(() => routeSpecialRead(fakeUrl("session://019a1234/events?limit=5001"), undefined)).toThrow(/1\.\.5000/);
+		expect(() => routeSpecialRead(fakeUrl("sessions://here/agents"), {})).toThrow(/sessionId/);
+		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/agents?limit=10"), undefined)).toThrow(/query/);
+		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/events?bad=1"), undefined)).toThrow(/unknown query parameter/);
+		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/events?limit=5001"), undefined)).toThrow(/1\.\.5000/);
 	});
 
 	test("promptDoc and url-grammar document /agents and /events", () => {
@@ -86,10 +96,10 @@ describe("session:// /agents and /events routing", () => {
 		expect(handler.promptDoc()).toContain("/agents");
 		expect(handler.promptDoc()).toContain("/events");
 		const ref = handler.promptReference();
-		expect(ref).toContain("session://<id>/agents");
-		expect(ref).toContain("session://here/agents");
-		expect(ref).toContain("session://<id>/events");
-		expect(ref).toContain("session://here/events");
+		expect(ref).toContain("sessions://<id>/agents");
+		expect(ref).toContain("sessions://here/agents");
+		expect(ref).toContain("sessions://<id>/events");
+		expect(ref).toContain("sessions://here/events");
 	});
 });
 
