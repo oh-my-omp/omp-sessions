@@ -113,9 +113,9 @@ pub fn handle(request: &Request) -> Result<Reply> {
 	}
 }
 
-/// Canonical session:// URL of a transcript.
+/// Canonical sessions:// URL of a transcript.
 pub fn transcript_url(sid: &str, agent: &str) -> String {
-	if agent.is_empty() { format!("session://{sid}") } else { format!("session://{sid}/agents/{agent}") }
+	if agent.is_empty() { format!("sessions://{sid}") } else { format!("sessions://{sid}/agents/{agent}") }
 }
 
 /// One transcript of a session: the root (`agent` empty) or a subagent, with

@@ -3,7 +3,7 @@ name = "omp-sessions-engine"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Reads omp session files for the omp-sessions plugin: session:// rendering, rows and SQL relations"
+description = "Reads omp session files for the omp-sessions plugin: sessions:// rendering, rows and SQL relations"
 
 [lib]
 name = "engine"

@@ -1,6 +1,6 @@
 //! Renderers: the timeline (column-0 headers, every body line indented two
 //! spaces), events JSONL records for jq, and one-entry detail. Pure functions
-//! of the loaded session; `base` is the session:// URL the reader used for this
+//! of the loaded session; `base` is the sessions:// URL the reader used for this
 //! session (or subagent), so every pointer printed here can be read back directly.
 
 use std::collections::HashMap;
@@ -810,7 +810,7 @@ mod tests {
 			event(1, "e2", "2026-10-28T10:07:00", 2, EventKind::Say { text: Text::Plain("ok".to_string()) }),
 			event(2, "e3", "2026-10-29T09:00:00", 3, EventKind::Say { text: Text::Plain("next".to_string()) }),
 		]);
-		let out = render_timeline(&session, "session://s1", "session://s1", None, &no_filter());
+		let out = render_timeline(&session, "sessions://s1", "sessions://s1", None, &no_filter());
 		assert!(out.contains("── turn 1"), "{out}");
 		assert!(out.contains("── idle 7m00s ──"), "{out}");
 		assert!(out.contains("── 2026-10-29 ──"), "{out}");
@@ -824,7 +824,7 @@ mod tests {
 			event(1, "e2", "2026-10-28T10:01:00", 2, EventKind::Call { call: call("read", Value::Null, CallStatus::Ok) }),
 			event(1, "e2", "2026-10-28T10:01:01", 2, EventKind::Call { call: call("write", Value::Null, CallStatus::Ok) }),
 		]);
-		let out = render_timeline(&session, "session://s1", "session://s1", None, &no_filter());
+		let out = render_timeline(&session, "sessions://s1", "sessions://s1", None, &no_filter());
 		assert_eq!(out.matches("calls #e2").count(), 1, "{out}");
 		assert!(out.contains("read() ok"), "{out}");
 		assert!(out.contains("write() ok"), "{out}");
@@ -838,12 +838,12 @@ mod tests {
 		]);
 		let types = parse_type_filter(&["say"]).unwrap();
 		let filter = EventFilter { types, window: None };
-		let records = event_records(&session, "session://s1", &filter);
+		let records = event_records(&session, "sessions://s1", &filter);
 		assert_eq!(records.len(), 1);
 		let text = json::stringify(&records[0], None);
 		assert!(text.starts_with("{\"sid\":\"s1\",\"agent\":\"\",\"turn\":1,"), "{text}");
 		assert!(text.contains("\"text\":\"abc…[clipped: 100 chars total]\""), "{text}");
-		assert!(text.ends_with(",\"url\":\"session://s1/entry/e2\"}"), "{text}");
+		assert!(text.ends_with(",\"url\":\"sessions://s1/entry/e2\"}"), "{text}");
 	}
 
 	#[test]
@@ -856,8 +856,8 @@ mod tests {
 			("leafId", Value::Str("e0".to_string())),
 		]);
 		let detail = EntryDetail { line: 7, record, call: None, start: None };
-		let out = render_entry(&detail, "session://s1", "s1");
-		assert!(out.starts_with("entry #e1 · line 7 · summary · raw session://s1/raw.jsonl:7\n"), "{out}");
+		let out = render_entry(&detail, "sessions://s1", "s1");
+		assert!(out.starts_with("entry #e1 · line 7 · summary · raw sessions://s1/raw.jsonl:7\n"), "{out}");
 		assert!(out.contains("\n{\n  \"id\": \"e1\","), "{out}");
 	}
 

@@ -1,30 +1,32 @@
-session:// — read other OMP sessions on this machine (read-only, rendered on each read)
+sessions:// — read other OMP sessions on this machine (read-only, rendered on each read)
+  (omp's own session:// lists this project's sessions and renders one whole transcript; the
+  timeline, entries, events, filters and the grep tree below are sessions://)
 
 FIND A SESSION
   omp's `archive` eval global lists projects and sessions, searches prompts and reads recaps
   (archive.projects, archive.sessions, archive.search, archive.prompts, archive.recaps); its
-  session ids open here as session://<id>/….
+  session ids open here as sessions://<id>/….
 
 READ A SESSION   (<id> = any unique id prefix; listed paths below use the full id)
-  session://<id>/timeline       active-branch timeline: user, developer, thinking, say, IRC in/out,
+  sessions://<id>/timeline      active-branch timeline: user, developer, thinking, say, IRC in/out,
                                 dispatches and subagent results in full; tool calls one line each
                                 as tool(args) status #<result entry> // intent; markers one line
-  session://<id>/events.jsonl[?q=<jq>]   the same events as JSONL (fields: sid agent turn t kind entry
+  sessions://<id>/events.jsonl[?q=<jq>]   the same events as JSONL (fields: sid agent turn t kind entry
                                 block line url; text | callId tool args intent status resultEntry
                                 resultChars durMs | from to | children | id status duration)
-  session://<id>/entry/<entry-id>   one entry in full; for a tool result: its arguments, intent,
-                                    timing and the whole result text
-  session://<id>/entry/@<line>      the entry on that physical line of raw.jsonl
-  session://<id>/raw.jsonl          the session file itself (read/grep only; no jq)
-  session://<id>/agents         transcript tree as JSON: { rows: [{ sid, agent, parent, file, bytes, modified }] }
-                                (session://here/agents resolves the current session)
-  session://<id>/agents/        subagent tree; session://<id>/agents/<AgentId>/{timeline,events.jsonl,entry/…}
-  session://<id>/events[?type=…&agent=…&limit=N&offset=N]
+  sessions://<id>/entry/<entry-id>   one entry in full; for a tool result: its arguments, intent,
+                                     timing and the whole result text
+  sessions://<id>/entry/@<line>      the entry on that physical line of raw.jsonl
+  sessions://<id>/raw.jsonl          the session file itself (read/grep only; no jq)
+  sessions://<id>/agents        transcript tree as JSON: { rows: [{ sid, agent, parent, file, bytes, modified }] }
+                                (sessions://here/agents resolves the current session)
+  sessions://<id>/agents/       subagent tree; sessions://<id>/agents/<AgentId>/{timeline,events.jsonl,entry/…}
+  sessions://<id>/events[?type=…&agent=…&limit=N&offset=N]
                                 paginated active-branch events as JSON: { rows, total, offset, next }
-                                (default limit 500, max 5000; session://here/events resolves the current session)
-  session://<id>/artifacts/<N>      that session's artifact://N; session://<id>/local/<path> its local://
+                                (default limit 500, max 5000; sessions://here/events resolves the current session)
+  sessions://<id>/artifacts/<N>      that session's artifact://N; sessions://<id>/local/<path> its local://
   References to artifact://, agent://, history:// and local:// inside a timeline are already
-  rewritten to these session:// URLs.
+  rewritten to these sessions:// URLs.
 
 TIMELINE FORMAT
   Header lines start at column 0: HH:MM:SS <kind> #<entry>[.<block>] …; every body line is
@@ -32,10 +34,10 @@ TIMELINE FORMAT
   "── idle …" marks gaps of 5 minutes or more. Clipped text ends with a pointer to entry/<id>.
 
 FILTER BY TYPE   (timeline and events.jsonl, root sessions and subagents)
-  ?type=<filter>                 e.g. session://<id>/timeline?type=thinking,irc
-  session://type/<filter>/<path> the same filter as a path prefix, needed under a grep glob
+  ?type=<filter>                 e.g. sessions://<id>/timeline?type=thinking,irc
+  sessions://type/<filter>/<path> the same filter as a path prefix, needed under a grep glob
                                  (after a glob segment "?" is glob text): grep path=
-                                 session://type/thinking/here/2026-10-2*/*/timeline
+                                 sessions://type/thinking/here/2026-10-2*/*/timeline
   <filter> is a comma list (repeated type= and a prefix plus ?type= all add up):
     kinds   user developer thinking say call irc_out irc_in dispatch subresult exec marker
             (header labels work too: calls, result)
@@ -65,9 +67,9 @@ FILTER BY TIME   (timeline and events.jsonl, root sessions and subagents; ANDed 
   to absolute bounds. No path-prefix form: under a grep glob, narrow by the <YYYY-MM-DD> segment.
 
 GREP (walks only this tree, so each session is searched once)
-  session://projects/<bucket>/<YYYY-MM-DD>/<full-id>/timeline   and …/agents/<AgentId>/timeline
-  session://here/…                                              the current project
-  e.g. grep pattern path=session://here/2026-10-2*/*/timeline ; one grep call covers roughly 7 GB
+  sessions://projects/<bucket>/<YYYY-MM-DD>/<full-id>/timeline   and …/agents/<AgentId>/timeline
+  sessions://here/…                                              the current project
+  e.g. grep pattern path=sessions://here/2026-10-2*/*/timeline ; one grep call covers roughly 7 GB
   of session files in its 30 s budget, so narrow by project and date. raw.jsonl is not listed:
   grep it by its full URL when tool output must be searched. A session file named without a timestamp
   (current.jsonl) takes its id and date from its header; when several files hold one id on one day,
@@ -76,13 +78,13 @@ GREP (walks only this tree, so each session is searched once)
 
 JQ  (?q=<filter>&raw=true&compact=true&offset=N&limit=N; ?query=<filter> is the same as ?q=, and the
      first of them counts; percent-encode & and %)
-  session://<id>/events.jsonl?q=select(.kind=="user")|.text&raw=true
-  session://<id>/events.jsonl?q=select(.kind=="call" and .status=="error")|{t,tool,args,url}
-  session://<id>/events.jsonl?q=select(.tool=="bash")|.args.command&raw=true
-  session://<id>/events.jsonl?q=[., inputs]|map(select(.tool))|group_by(.tool)|map({tool:.[0].tool,n:length})
+  sessions://<id>/events.jsonl?q=select(.kind=="user")|.text&raw=true
+  sessions://<id>/events.jsonl?q=select(.kind=="call" and .status=="error")|{t,tool,args,url}
+  sessions://<id>/events.jsonl?q=select(.tool=="bash")|.args.command&raw=true
+  sessions://<id>/events.jsonl?q=[., inputs]|map(select(.tool))|group_by(.tool)|map({tool:.[0].tool,n:length})
 
 FROM A HIT TO DETAIL
-  timeline hit on a header line   → read session://<id>/entry/<entry-id> (the #id on that line)
-  timeline hit on a body line     → read session://<id>/timeline:<line-10>-<line> and take the header above
-  raw.jsonl hit at line L         → read session://<id>/entry/@L
+  timeline hit on a header line   → read sessions://<id>/entry/<entry-id> (the #id on that line)
+  timeline hit on a body line     → read sessions://<id>/timeline:<line-10>-<line> and take the header above
+  raw.jsonl hit at line L         → read sessions://<id>/entry/@L
   events.jsonl hit                → its url field

@@ -20,7 +20,7 @@ pub const PROTOCOL: u32 = 1;
 pub struct Context {
 	/// omp's sessions root (`getSessionsDir()`).
 	pub sessions_dir: String,
-	/// The caller's project session directory (`sessionDirForCwd(cwd)`), the target of `session://here/`.
+	/// The caller's project session directory (`sessionDirForCwd(cwd)`), the target of `sessions://here/`.
 	pub here_dir: String,
 	/// The engine's cold cache directory under omp's agent cache root (decision
 	/// §16). Empty: no cache is read or written. A request that loads a
