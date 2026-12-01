@@ -5,10 +5,10 @@
  * registers the two entry points with omp, turns their calls into engine requests, runs the
  * engine processes and puts their errors on omp's result surfaces.
  *
- * `session://` (src/handler.ts): a read-only internal-URL scheme. `read` renders a session's
+ * `sessions://` (src/handler.ts): a read-only internal-URL scheme. `read` renders a session's
  * active-branch timeline, filterable by event type and time window, single entries in full,
  * events JSONL with jq, `.../agents` transcript tree JSON, and `.../events` paginated events JSON
- * (with `session://here/agents` and `session://here/events` for the active session); `grep`/`glob`
+ * (with `sessions://here/agents` and `sessions://here/events` for the active session); `grep`/`glob`
  * walk one tree (projects/<bucket>/<date>/<id>/timeline) through readDirectory. The URL grammar is
  * served at `help://read/urls`. Each call runs one engine read process. Registered at factory load
  * in omp's process-global InternalUrlRouter, for main and subagent sessions alike; never replaces an
@@ -30,7 +30,7 @@
  * sessions directory.
  *
  * Failure policy: hooks and tools never throw into omp; registration and activation errors are
- * logged with `pi.logger.warn`, call failures come back as `session://: <kind>: <message>` read
+ * logged with `pi.logger.warn`, call failures come back as `sessions://: <kind>: <message>` read
  * errors and `session_query <sql|export> failed: <kind>: <message>` tool errors.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -63,7 +63,7 @@ export default function ompSessions(pi: ExtensionAPI): void {
 	try {
 		registerScheme(pi);
 	} catch (error) {
-		pi.logger.warn("omp-sessions: session:// registration failed", { error: errorText(error) });
+		pi.logger.warn("omp-sessions: sessions:// registration failed", { error: errorText(error) });
 	}
 	try {
 		registerToolTopics("omp-sessions", [sessionQuerySqlTopic()]);

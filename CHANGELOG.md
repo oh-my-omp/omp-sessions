@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- The URL scheme is now `sessions://` instead of `session://`, because omp 19.4.0 owns `session://` as a built-in (it lists the project's sessions and renders one whole transcript) and the plugin's registration of it failed with `omp-sessions: omp owns session://`; every route keeps its path under `sessions://` (`sessions://<sid>/timeline`, `sessions://<sid>/entry/<id>`, `sessions://here/agents`, `sessions://here/<date>/*/timeline`), and the `url` columns of `session_query` and the references the engine rewrites now start with `sessions://`
+
 ## [0.4.0] - 2026-11-28
 
 ### Breaking Changes

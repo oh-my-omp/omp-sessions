@@ -5,7 +5,7 @@
 //   bun scripts/engine.ts artifact <target> <dir>   build <target>'s release asset into <dir>
 //   bun scripts/engine.ts plan                      print `tag=v<version>` when that Release lacks digests.json
 //   bun scripts/engine.ts publish <tag> <dir>       upload the six assets in <dir>, then their digests.json
-//   bun scripts/engine.ts smoke <binary>            have an engine binary answer one session:// read (run by hand)
+//   bun scripts/engine.ts smoke <binary>            have an engine binary answer one sessions:// read (run by hand)
 // artifact, plan and publish are the jobs of .github/workflows/engine-assets.yml (decision §19).
 // check, protocol and test link DuckDB's prebuilt library (feature `prebuilt`, see engine/Cargo.toml);
 // build and artifact compile the bundled DuckDB that ships.
@@ -120,11 +120,11 @@ const SMOKE_SID = "01ff0000-0000-7000-8000-000000000057";
 const SMOKE_TEXT = "omp-sessions engine release smoke";
 
 /**
- * Sends one `resolve session://<sid>/timeline` request over a one-session sessions directory to
+ * Sends one `resolve sessions://<sid>/timeline` request over a one-session sessions directory to
  * `engine read`, and fails unless the answer is the timeline holding the session's user message.
  */
 function smoke(engine: string, protocolVersion: number): void {
-	const href = `session://${SMOKE_SID}/timeline`;
+	const href = `sessions://${SMOKE_SID}/timeline`;
 	const run = smokeRead(engine, protocolVersion, href);
 	const answer = run.stdout.toString().split("\n")[0] ?? "";
 	if (run.exitCode !== 0) fail(`${engine} read exited ${run.exitCode}: ${run.stderr.toString()}`);

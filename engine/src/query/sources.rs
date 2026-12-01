@@ -555,7 +555,7 @@ fn session_row(session: &SessionRef) -> Option<Vec<Cell>> {
 		Cell::Int(info.assistant_turns as i64),
 		Cell::Int(info.size as i64),
 		Cell::text(info.parent_session_path.clone()),
-		Cell::Str(format!("session://{}", info.id)),
+		Cell::Str(format!("sessions://{}", info.id)),
 	])
 }
 

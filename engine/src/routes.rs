@@ -1,6 +1,6 @@
-//! session:// URL grammar → Route, and resolution of routes to session files.
+//! sessions:// URL grammar → Route, and resolution of routes to session files.
 //! One traversable tree (projects/<bucket>/<date>/<sid>/…) so grep never
-//! visits a session twice; `session://<id-prefix>/…`, `here/…` and detail
+//! visits a session twice; `sessions://<id-prefix>/…`, `here/…` and detail
 //! leaves resolve directly but are not listed. The routes removed by decision
 //! §8 parse to a `bad_request` naming their replacement.
 
@@ -80,7 +80,7 @@ pub const ARCHIVE_HINT: &str = "List and search sessions with omp's archive eval
 const ARCHIVE: &str = "list and search sessions with omp's archive eval global (archive.sessions, archive.search).";
 
 fn invalid(url: &str, why: &str) -> EngineError {
-	EngineError::bad_request(format!("Invalid session:// URL {url}: {why}. {GRAMMAR}"))
+	EngineError::bad_request(format!("Invalid sessions:// URL {url}: {why}. {GRAMMAR}"))
 }
 
 fn removed(route: &str) -> EngineError {
@@ -224,8 +224,8 @@ fn bucket_route(bucket: BucketRef, rest: &[String], url: &str) -> Result<Route> 
 	let Some((date, more)) = rest.split_first() else { return Ok(Route::Bucket(bucket)) };
 	if date == "sessions.jsonl" && more.is_empty() {
 		return Err(removed(&match &bucket {
-			BucketRef::Here => "session://here/sessions.jsonl".to_owned(),
-			BucketRef::Named(name) => format!("session://projects/{name}/sessions.jsonl"),
+			BucketRef::Here => "sessions://here/sessions.jsonl".to_owned(),
+			BucketRef::Named(name) => format!("sessions://projects/{name}/sessions.jsonl"),
 		}));
 	}
 	if !is_date(date) {
@@ -246,9 +246,9 @@ fn route(host: &str, rest: &[String], url: &str) -> Result<Route> {
 			}
 			Ok(Route::Root)
 		}
-		"README" => Err(EngineError::bad_request("session://README was removed: the session:// grammar is in help://read/urls.")),
-		"sessions.jsonl" => Err(removed("session://sessions.jsonl")),
-		"find" => Err(removed("session://find")),
+		"README" => Err(EngineError::bad_request("sessions://README was removed: the sessions:// grammar is in help://read/urls.")),
+		"sessions.jsonl" => Err(removed("sessions://sessions.jsonl")),
+		"find" => Err(removed("sessions://find")),
 		"here" => bucket_route(BucketRef::Here, rest, url),
 		"projects" => {
 			let Some((bucket, more)) = rest.split_first() else { return Ok(Route::Projects) };
@@ -295,7 +295,7 @@ pub(crate) fn decode_uri_component(text: &str) -> Option<String> {
 	String::from_utf8(out).ok()
 }
 
-/// Parses a session:// URL's host and path (`url` is the whole href, for messages).
+/// Parses a sessions:// URL's host and path (`url` is the whole href, for messages).
 pub fn parse_target(host: &str, pathname: &str, url: &str) -> Result<Target> {
 	let rest = pathname
 		.split('/')
@@ -307,7 +307,7 @@ pub fn parse_target(host: &str, pathname: &str, url: &str) -> Result<Target> {
 	}
 	match rest.as_slice() {
 		[filter, inner_host, inner @ ..] => Ok(Target { route: route(inner_host, inner, url)?, path_types: vec![filter.clone()] }),
-		_ => Err(invalid(url, "use session://type/<filter>/<path>, e.g. session://type/thinking/here/")),
+		_ => Err(invalid(url, "use sessions://type/<filter>/<path>, e.g. sessions://type/thinking/here/")),
 	}
 }
 
@@ -540,7 +540,7 @@ pub fn agent_file(root: &SessionRef, agent: &str) -> Result<PathBuf> {
 		return Ok(direct);
 	}
 	search_file(&child_dir(&root.file), &name, 0).ok_or_else(|| {
-		EngineError::not_found(format!("No subagent {agent} in session {sid}. List them with session://{sid}/agents/", sid = root.sid))
+		EngineError::not_found(format!("No subagent {agent} in session {sid}. List them with sessions://{sid}/agents/", sid = root.sid))
 	})
 }
 
@@ -573,7 +573,7 @@ mod tests {
 	use super::*;
 
 	fn parse(url: &str) -> Result<Target> {
-		let rest = url.strip_prefix("session://").unwrap();
+		let rest = url.strip_prefix("sessions://").unwrap();
 		let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
 		parse_target(host, &format!("/{path}"), url)
 	}
@@ -593,22 +593,22 @@ mod tests {
 
 	#[test]
 	fn session_routes() {
-		assert_eq!(route_of("session://"), Route::Root);
-		assert_eq!(route_of("session://projects"), Route::Projects);
-		assert_eq!(route_of("session://here/"), Route::Bucket(BucketRef::Here));
-		assert_eq!(route_of("session://01ab/timeline"), Route::Timeline(prefix("01ab")));
-		assert_eq!(route_of("session://01ab/entry/@12"), Route::Entry { at: prefix("01ab"), selector: EntrySelector::Line(12) });
-		assert_eq!(route_of("session://01ab/entry/%40%2012"), Route::Entry { at: prefix("01ab"), selector: EntrySelector::Line(12) });
-		assert_eq!(route_of("session://01ab/artifacts/3"), Route::Artifact { at: prefix("01ab"), id: "3".into() });
-		assert_eq!(route_of("session://01ab/local/a/b.md"), Route::Local { at: prefix("01ab"), relative: "a/b.md".into() });
+		assert_eq!(route_of("sessions://"), Route::Root);
+		assert_eq!(route_of("sessions://projects"), Route::Projects);
+		assert_eq!(route_of("sessions://here/"), Route::Bucket(BucketRef::Here));
+		assert_eq!(route_of("sessions://01ab/timeline"), Route::Timeline(prefix("01ab")));
+		assert_eq!(route_of("sessions://01ab/entry/@12"), Route::Entry { at: prefix("01ab"), selector: EntrySelector::Line(12) });
+		assert_eq!(route_of("sessions://01ab/entry/%40%2012"), Route::Entry { at: prefix("01ab"), selector: EntrySelector::Line(12) });
+		assert_eq!(route_of("sessions://01ab/artifacts/3"), Route::Artifact { at: prefix("01ab"), id: "3".into() });
+		assert_eq!(route_of("sessions://01ab/local/a/b.md"), Route::Local { at: prefix("01ab"), relative: "a/b.md".into() });
 		assert_eq!(
-			route_of("session://projects/-w/2026-10-28/01ab/agents/A.B/events.jsonl"),
+			route_of("sessions://projects/-w/2026-10-28/01ab/agents/A.B/events.jsonl"),
 			Route::Events(SessionPath {
 				locator: Locator::Listed { bucket: BucketRef::Named("-w".into()), date: "2026-10-28".into(), sid: "01ab".into() },
 				agent: "A.B".into(),
 			})
 		);
-		let typed = parse("session://type/thinking,irc/here/2026-10-28").unwrap();
+		let typed = parse("sessions://type/thinking,irc/here/2026-10-28").unwrap();
 		assert_eq!(typed.path_types, vec!["thinking,irc".to_owned()]);
 		assert_eq!(typed.route, Route::Date { bucket: BucketRef::Here, date: "2026-10-28".into() });
 	}
@@ -616,15 +616,15 @@ mod tests {
 	#[test]
 	fn removed_routes_name_their_replacement() {
 		assert_eq!(
-			message("session://README"),
-			(ErrorKind::BadRequest, "session://README was removed: the session:// grammar is in help://read/urls.".into())
+			message("sessions://README"),
+			(ErrorKind::BadRequest, "sessions://README was removed: the sessions:// grammar is in help://read/urls.".into())
 		);
 		for (url, named) in [
-			("session://find?text=x", "session://find"),
-			("session://sessions.jsonl", "session://sessions.jsonl"),
-			("session://here/sessions.jsonl", "session://here/sessions.jsonl"),
-			("session://projects/-w/sessions.jsonl", "session://projects/-w/sessions.jsonl"),
-			("session://type/x/find", "session://find"),
+			("sessions://find?text=x", "sessions://find"),
+			("sessions://sessions.jsonl", "sessions://sessions.jsonl"),
+			("sessions://here/sessions.jsonl", "sessions://here/sessions.jsonl"),
+			("sessions://projects/-w/sessions.jsonl", "sessions://projects/-w/sessions.jsonl"),
+			("sessions://type/x/find", "sessions://find"),
 		] {
 			let (kind, text) = message(url.split('?').next().unwrap());
 			assert_eq!(kind, ErrorKind::BadRequest);
@@ -635,18 +635,18 @@ mod tests {
 	#[test]
 	fn grammar_errors_name_the_segment() {
 		for (url, why) in [
-			("session://01ab/entry/@0", "bad line \"@0\""),
-			("session://01ab/entry/@1.5", "bad line \"@1.5\""),
-			("session://01ab/nope", "unknown path /nope"),
-			("session://01ab/agents/a b/timeline", "bad agent id \"a b\""),
-			("session://here/2026-1-1", "expected a YYYY-MM-DD date, got \"2026-1-1\""),
-			("session://projects/..", "bad path segment \"..\""),
-			("session://01ab/local/a%2Fb", "bad path segment \"a/b\""),
-			("session://x.y/timeline", "\"x.y\" is not a session id prefix"),
-			("session://type/x", "use session://type/<filter>/<path>, e.g. session://type/thinking/here/"),
-			("session://01ab/local/%E0%A4", "bad percent-encoding in path segment \"%E0%A4\""),
+			("sessions://01ab/entry/@0", "bad line \"@0\""),
+			("sessions://01ab/entry/@1.5", "bad line \"@1.5\""),
+			("sessions://01ab/nope", "unknown path /nope"),
+			("sessions://01ab/agents/a b/timeline", "bad agent id \"a b\""),
+			("sessions://here/2026-1-1", "expected a YYYY-MM-DD date, got \"2026-1-1\""),
+			("sessions://projects/..", "bad path segment \"..\""),
+			("sessions://01ab/local/a%2Fb", "bad path segment \"a/b\""),
+			("sessions://x.y/timeline", "\"x.y\" is not a session id prefix"),
+			("sessions://type/x", "use sessions://type/<filter>/<path>, e.g. sessions://type/thinking/here/"),
+			("sessions://01ab/local/%E0%A4", "bad percent-encoding in path segment \"%E0%A4\""),
 		] {
-			assert_eq!(message(url), (ErrorKind::BadRequest, format!("Invalid session:// URL {url}: {why}. {GRAMMAR}")), "{url}");
+			assert_eq!(message(url), (ErrorKind::BadRequest, format!("Invalid sessions:// URL {url}: {why}. {GRAMMAR}")), "{url}");
 		}
 	}
 
@@ -728,7 +728,7 @@ mod tests {
 		assert_eq!(agent_file(&session, "A.B").unwrap(), children.join("A").join("A.B.jsonl"));
 		assert_eq!(agent_file(&session, "Z").unwrap(), children.join("x").join("y").join("Z.jsonl"));
 		let missing = agent_file(&session, "Q").unwrap_err();
-		assert_eq!((missing.kind, missing.message.as_str()), (ErrorKind::NotFound, "No subagent Q in session s. List them with session://s/agents/"));
+		assert_eq!((missing.kind, missing.message.as_str()), (ErrorKind::NotFound, "No subagent Q in session s. List them with sessions://s/agents/"));
 		fs::remove_dir_all(&root).unwrap();
 	}
 }

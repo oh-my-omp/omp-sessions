@@ -1,7 +1,7 @@
 {
 	"name": "omp-sessions",
 	"version": "0.4.0",
-	"description": "Reads the omp sessions on this machine: the session:// URL scheme for read and grep, and session_query for SQL over the session files from eval",
+	"description": "Reads the omp sessions on this machine: the sessions:// URL scheme for read and grep, and session_query for SQL over the session files from eval",
 	"type": "module",
 	"repository": {
 		"type": "git",
