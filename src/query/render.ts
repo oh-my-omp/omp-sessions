@@ -1,14 +1,35 @@
+import { z } from "@oh-my-pi/omptype/zod";
 import type { ToolDefinition, ToolRenderResultOptions } from "@oh-my-pi/pi-coding-agent";
 import { type JSX, type JSXNode, jsx, nativeRendering } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { tr } from "../../omomp-shared/i18n.ts";
-import { type ChangesDetails, type Details, type ExportedDetails, parseDetails, type RowsDetails } from "./details.ts";
+import { type ChangesDetails, type Details, type ExportedDetails, parseDetails, type RowsDetails, rowKeys } from "./details.ts";
 import type { parameters } from "./tool.ts";
 
 type SessionQueryDefinition = ToolDefinition<typeof parameters, Details>;
-type SessionQueryArgs = Parameters<NonNullable<SessionQueryDefinition["renderCall"]>>[0];
 type SessionQueryResult = Parameters<NonNullable<SessionQueryDefinition["renderResult"]>>[0];
+
+const shownArgs = z.object({
+	query: z.string().optional().catch(undefined),
+	export_to: z
+		.object({
+			path: z.string().optional().catch(undefined),
+			format: z.string().optional().catch(undefined),
+		})
+		.optional()
+		.catch(undefined),
+	sids: z.array(z.string()).optional().catch(undefined),
+	from: z.string().optional().catch(undefined),
+});
+
+type ShownArgs = z.infer<typeof shownArgs>;
+
+function parseShownArgs(raw: unknown): ShownArgs | undefined {
+	const parsed = shownArgs.safeParse(raw);
+	return parsed.success ? parsed.data : undefined;
+}
+
 type TableRows = Exclude<NonNullable<JSX.IntrinsicElements["table"]["rows"]>, () => unknown>;
 type CellText = TableRows[number]["cells"][string];
 
@@ -28,10 +49,15 @@ function oneLine(text: string): string {
 	return clean(text).replace(/\s+/g, " ").trim();
 }
 
-function argsSummary(args: SessionQueryArgs | undefined): string {
-	const query = typeof args?.query === "string" ? oneLine(args.query) : "";
-	const target = args?.export_to ? `→ ${args.export_to.format} ${oneLine(args.export_to.path)}` : "";
-	const scope = args?.sids ? args.sids.map(oneLine).join(",") : (args?.from ?? "");
+function argsSummary(raw: unknown): string {
+	const args = parseShownArgs(raw);
+	const query = args?.query === undefined ? "" : oneLine(args.query);
+	const destination = [args?.export_to?.format, args?.export_to?.path]
+		.flatMap((part) => (part === undefined ? [] : [oneLine(part)]))
+		.filter((part) => part !== "")
+		.join(" ");
+	const target = destination === "" ? "" : `→ ${destination}`;
+	const scope = args?.sids !== undefined && args.sids.length > 0 ? args.sids.map(oneLine).join(",") : oneLine(args?.from ?? "");
 	return [query, target, scope].filter((part) => part !== "").join("  ");
 }
 
@@ -50,7 +76,7 @@ function glyph(outcome: Outcome): JSXNode {
 	}
 }
 
-function headRow(args: SessionQueryArgs | undefined, outcome: Outcome): JSXNode {
+function headRow(args: unknown, outcome: Outcome): JSXNode {
 	return node("row", {
 		gap: "sm",
 		align: "baseline",
@@ -82,12 +108,13 @@ function rowsBody(details: RowsDetails, folded: boolean): JSXNode {
 	if (details.rows.length === 0) return note(tr("No rows", "没有结果行"));
 	const shown = folded ? details.rows.slice(0, PREVIEW_ROWS) : details.rows;
 	const hidden = details.rows.length - shown.length;
+	const keys = rowKeys(details.columns);
 	return [
 		node("table", {
 			cols: details.columns.map((column, index) => ({ id: columnId(index), head: oneLine(column), truncate: "end" })),
 			rows: shown.map((row, rowIndex) => ({
 				id: String(rowIndex),
-				cells: Object.fromEntries(details.columns.map((column, index) => [columnId(index), cellText(row[column])])),
+				cells: Object.fromEntries(keys.map((key, index) => [columnId(index), cellText(row[key])])),
 			})),
 		}),
 		hidden > 0 && note(tr(`${hidden} more rows`, `另有 ${hidden} 行`)),
@@ -132,16 +159,12 @@ function errorBody(result: SessionQueryResult): JSXNode {
 	return text === "" ? undefined : node("text", { tone: "error", spans: [{ t: text }], wrap: "word" });
 }
 
-export function renderSessionQueryCall(args: SessionQueryArgs): JSXNode | undefined {
+export function renderSessionQueryCall(args: unknown): JSXNode | undefined {
 	if (nativeRendering()) return undefined;
 	return headRow(args, "running");
 }
 
-export function renderSessionQueryResult(
-	result: SessionQueryResult,
-	options: ToolRenderResultOptions,
-	args: SessionQueryArgs | undefined,
-): JSXNode | undefined {
+export function renderSessionQueryResult(result: SessionQueryResult, options: ToolRenderResultOptions, args: unknown): JSXNode | undefined {
 	const failed = result.isError === true;
 	if (nativeRendering()) return failed ? undefined : detailsBody(result.details, !options.expanded || options.isPartial);
 	if (failed) return [headRow(args, "error"), errorBody(result)];

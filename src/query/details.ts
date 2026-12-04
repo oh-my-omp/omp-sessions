@@ -28,6 +28,15 @@ export type Details = RowsDetails | ChangesDetails | ExportedDetails;
 
 export type QueryDetails = RowsDetails | ChangesDetails | ({ readonly kind: "exported" } & ExportedDetails);
 
+export function rowKeys(columns: readonly string[]): string[] {
+	const seen = new Map<string, number>();
+	return columns.map((column) => {
+		const count = seen.get(column) ?? 0;
+		seen.set(column, count + 1);
+		return count === 0 ? column : `${column}:${count}`;
+	});
+}
+
 export function parseDetails(raw: unknown): QueryDetails | undefined {
 	const rows = rowsDetails.safeParse(raw);
 	if (rows.success) return rows.data;

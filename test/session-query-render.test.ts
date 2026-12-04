@@ -4,7 +4,7 @@ import { isUiNode, resolveChildren, setNativeRenderingForTest, type UiKind, type
 import { LANGUAGE_ENV } from "../omomp-shared/i18n.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
-import { type Details, queryDetails } from "../src/query/details.ts";
+import { type Details, queryDetails, rowKeys } from "../src/query/details.ts";
 import { PREVIEW_ROWS } from "../src/query/render.ts";
 import { sessionQueryTool } from "../src/query/tool.ts";
 
@@ -155,6 +155,36 @@ describe("session_query card", () => {
 		expect(head?.children()[2]?.props()).toMatchObject({ tone: "muted", spans: [{ t: "SELECT 1  → json /tmp/x.json" }] });
 		setNativeRenderingForTest(true);
 		expect(legacyParts(renderer, exportArgs, state).parts).toEqual([]);
+	});
+
+	test("repeated column names read the engine's numbered row keys, so each column shows its own value", () => {
+		expect(rowKeys(["a", "b", "a", "a"])).toEqual(["a", "b", "a:1", "a:2"]);
+		const details = queryDetails("sql", {
+			kind: "sqlRows",
+			columns: ["a", "b", "a", "a"],
+			rows: [{ a: 1, b: "x", "a:1": 2, "a:2": 3 }],
+			truncated: false,
+		});
+		const [table] = ofKind(draw(details).parts, "table");
+		expect(table?.props().cols.map((col) => col.head)).toEqual(["a", "b", "a", "a"]);
+		expect(table?.props().rows.map((row) => Object.values(row.cells))).toEqual([
+			[[{ t: "1", s: "num" }], "x", [{ t: "2", s: "num" }], [{ t: "3", s: "num" }]],
+		]);
+	});
+
+	test("while arguments stream in, the terminal head summarises only the fields that are already whole", () => {
+		const streaming = { ...state, argsComplete: false, executionStarted: false };
+		const summaryOf = (partial: Record<string, unknown>) => {
+			const [call] = legacyParts(renderer, partial as typeof args, streaming).parts;
+			const [head] = ofKind(call, "row");
+			expect(head?.children().map((node) => node.kind)).toEqual(["spinner", "text", "text"]);
+			return ofKind(head, "text").at(-1)?.props().spans;
+		};
+		expect(summaryOf({ query: "SELECT 1", export_to: {} })).toEqual([{ t: "SELECT 1" }]);
+		expect(summaryOf({ query: "SELECT 1", export_to: { path: "/tmp/x" } })).toEqual([{ t: "SELECT 1  → /tmp/x" }]);
+		expect(summaryOf({ query: "SELECT 1", sids: [] })).toEqual([{ t: "SELECT 1" }]);
+		expect(summaryOf({ query: "SELECT 1", sids: ["01a", 7] })).toEqual([{ t: "SELECT 1" }]);
+		expect(summaryOf({})).toEqual([{ t: "" }]);
 	});
 
 	test("labels follow the language at render time", () => {
