@@ -32,6 +32,7 @@
 		"@oh-my-pi/omptype": "*",
 		"@oh-my-pi/pi-coding-agent": "*",
 		"@oh-my-pi/pi-natives": "*",
+		"@oh-my-pi/pi-tui": "*",
 		"@oh-my-pi/pi-utils": "*"
 	},
 	"devDependencies": {
@@ -40,6 +41,7 @@
 		"@oh-my-pi/pi-ai": "latest",
 		"@oh-my-pi/pi-coding-agent": "latest",
 		"@oh-my-pi/pi-natives": "latest",
+		"@oh-my-pi/pi-tui": "latest",
 		"@oh-my-pi/pi-utils": "latest",
 		"@types/bun": "latest",
 		"typescript": "latest"

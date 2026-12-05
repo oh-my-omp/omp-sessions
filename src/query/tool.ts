@@ -13,9 +13,11 @@ import { omompTool, verbatim } from "../../omomp-shared/tool-entry.ts";
 import { engineContext } from "../engine/context.ts";
 import { EngineFailure, failureText } from "../engine/failure.ts";
 import type { Logger } from "../engine/frames.ts";
-import type { Context, Reply, Selection } from "../engine/protocol.ts";
+import type { Context, Selection } from "../engine/protocol.ts";
 import type { QueryOp, QueryProcesses } from "../engine/query.ts";
 import { readRequest } from "../engine/read.ts";
+import { type Details, queryDetails } from "./details.ts";
+import { renderSessionQueryCall, renderSessionQueryResult } from "./render.ts";
 
 export const TOOL = "session_query";
 
@@ -87,7 +89,6 @@ type SqlBinding =
 	| { key: string; kind: "null" };
 
 export type SessionQueryRequest = Omit<SessionQueryInput, "params"> & { params?: { bindings?: SqlBinding[] } };
-type Details = Record<string, unknown>;
 
 export const DESCRIPTION =
 	"Query OMP session history with DuckDB SQL (schema src, persistent main) or export to parquet/csv/json. Read help://session_query/sql before querying.";
@@ -310,28 +311,6 @@ async function materializeTables(
 	return out;
 }
 
-function details(opName: string, reply: Reply): Details {
-	switch (reply.kind) {
-		case "sqlRows":
-			return { kind: "rows", columns: reply.columns, rows: reply.rows, truncated: reply.truncated };
-		case "changes":
-			return { kind: "changes", changes: reply.changes };
-		case "exported":
-			return { path: reply.path, format: reply.format, rows: reply.rows, columns: reply.columns };
-		case "rows":
-		case "page":
-		case "resource":
-		case "directory":
-		case "entries":
-		case "located":
-			throw new Error(`the engine answered ${opName} with a ${reply.kind} reply`);
-		default: {
-			const unreachable: never = reply;
-			throw new Error(`Unhandled reply ${String(unreachable)}`);
-		}
-	}
-}
-
 async function run(
 	request: SessionQueryRequest,
 	processes: QueryProcesses,
@@ -363,7 +342,7 @@ async function run(
 				...(params ? { params } : {}),
 			};
 	const reply = await processes.call(sessionId, op, context, signal);
-	return details(op.op, reply);
+	return queryDetails(op.op, reply);
 }
 
 /** The most JSON text a direct call shows. */
@@ -445,7 +424,7 @@ export function approval(args: unknown): "read" | "write" {
 export function sessionQueryTool(
 	processes: QueryProcesses,
 	logger: Logger,
-): ToolDefinition<typeof parameters> & { docTopics(): Record<string, string> } {
+): ToolDefinition<typeof parameters, Details> & { docTopics(): Record<string, string>; readonly mergeCallAndResult: boolean } {
 	return {
 		name: TOOL,
 		label: tr("Session Query", "会话查询"),
@@ -453,6 +432,9 @@ export function sessionQueryTool(
 		approval,
 		parameters,
 		docTopics: toDocTopics([sessionQuerySqlTopic()]),
+		mergeCallAndResult: true,
+		renderCall: (args) => renderSessionQueryCall(args),
+		renderResult: (result, options, _theme, args) => renderSessionQueryResult(result, options, args),
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
 			let request: SessionQueryRequest;
 			try {
