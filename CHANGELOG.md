@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-06
+
 ### Changed
 
 - The `session_query` card draws its result from `details` instead of the JSON text: returned rows as a table with the query's columns (the first 10 rows until the card is expanded), changed rows and exports as key–value rows; in a plain terminal the card's first row is a head with a status glyph, `Session Query` and the arguments, query first, and in Tern the native tool card gives the head. The JSON text the model receives and its 8192-character cap are unchanged
