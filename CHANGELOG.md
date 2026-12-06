@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
 ### Breaking Changes
 
 - Retired the `sessions://` URL scheme and all `read`/`grep`/`glob` extensions (`help://read/urls` grammar, timeline rendering, `jq`, grep tree, and `omp-sessions-engine read`), leaving everyday session discovery, search, and reading to omp's native `archive` and `session://`; removed the `url` columns and `sessions://` reference rewriting from `src.sessions`, `src.transcripts`, and `src.events`, and bumped the wire protocol to version 2
