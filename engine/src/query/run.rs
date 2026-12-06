@@ -114,7 +114,7 @@ pub fn run_sql(duck: &Duck, query: &str, params: Option<&Bindings>, limit: usize
 			return Err(EngineError::new(
 				ErrorKind::Refused,
 				format!(
-					"statement {} is {}; session_query runs queries and changes to its own tables, views and macros only (use action \"export\" to write a file)",
+					"statement {} is {}; session_query runs queries and changes to its own tables, views and macros only (use export_to to write a file)",
 					index + 1,
 					kind.name()
 				),
@@ -182,10 +182,7 @@ fn resolve(target: &Path) -> PathBuf {
 	out
 }
 
-/// An absolute export path outside the sessions directory, whose directory
-/// exists. Both sides are compared as real paths, so another spelling of the
-/// sessions directory (case, 8.3 short names, symbolic links) still lies inside it.
-fn export_path(target: &str, sessions_dir: &str) -> Result<PathBuf> {
+fn export_path(target: &str, sessions_dir: &str, cache_dir: &str) -> Result<PathBuf> {
 	let path = Path::new(target);
 	if !path.is_absolute() {
 		return Err(EngineError::bad_request(format!("export path {target} is not absolute")));
@@ -206,12 +203,17 @@ fn export_path(target: &str, sessions_dir: &str) -> Result<PathBuf> {
 	if real.starts_with(&sessions) {
 		return Err(EngineError::new(ErrorKind::Refused, "export path lies inside the omp sessions directory"));
 	}
+	if !cache_dir.is_empty() {
+		let cache = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| resolve(Path::new(cache_dir)));
+		if real.starts_with(&cache) {
+			return Err(EngineError::new(ErrorKind::Refused, "export path lies inside the omp-sessions cache directory"));
+		}
+	}
 	Ok(resolved)
 }
 
-/// Runs `query` (one SELECT) and writes its whole result to `target` as `format`.
 pub fn export(database: &Database, query: &str, params: Option<&Bindings>, target: &str, format: ExportFormat, cancel: &Cancel) -> Result<Reply> {
-	let file = export_path(target, &database.sessions_dir)?;
+	let file = export_path(target, &database.sessions_dir, &database.cache_dir)?;
 	let mut extracted = database.duck.extract(query).map_err(|error| failed(error, cancel))?;
 	if extracted.total() != 1 {
 		return Err(EngineError::bad_request("export takes one statement that returns rows"));

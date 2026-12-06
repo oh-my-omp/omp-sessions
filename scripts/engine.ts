@@ -5,7 +5,7 @@
 //   bun scripts/engine.ts artifact <target> <dir>   build <target>'s release asset into <dir>
 //   bun scripts/engine.ts plan                      print `tag=v<version>` when that Release lacks digests.json
 //   bun scripts/engine.ts publish <tag> <dir>       upload the six assets in <dir>, then their digests.json
-//   bun scripts/engine.ts smoke <binary>            have an engine binary answer one sessions:// read (run by hand)
+//   bun scripts/engine.ts smoke <binary>            have an engine binary answer one indexed session_query SQL query (run by hand)
 // artifact, plan and publish are the jobs of .github/workflows/engine-assets.yml (decision §19).
 // check, protocol and test link DuckDB's prebuilt library (feature `prebuilt`, see engine/Cargo.toml);
 // build and artifact compile the bundled DuckDB that ships.
@@ -119,36 +119,30 @@ function ghOutput(args: readonly string[]): string {
 const SMOKE_SID = "01ff0000-0000-7000-8000-000000000057";
 const SMOKE_TEXT = "omp-sessions engine release smoke";
 
-/**
- * Sends one `resolve sessions://<sid>/timeline` request over a one-session sessions directory to
- * `engine read`, and fails unless the answer is the timeline holding the session's user message.
- */
 function smoke(engine: string, protocolVersion: number): void {
-	const href = `sessions://${SMOKE_SID}/timeline`;
-	const run = smokeRead(engine, protocolVersion, href);
+	const run = smokeQuery(engine, protocolVersion);
 	const answer = run.stdout.toString().split("\n")[0] ?? "";
-	if (run.exitCode !== 0) fail(`${engine} read exited ${run.exitCode}: ${run.stderr.toString()}`);
+	if (run.exitCode !== 0) fail(`${engine} query exited ${run.exitCode}: ${run.stderr.toString()}`);
 	let response: Response;
 	try {
 		response = JSON.parse(answer);
 	} catch {
-		fail(`${engine} read answered no response frame: ${JSON.stringify(answer.slice(0, 500))}`);
+		fail(`${engine} query answered no response frame: ${JSON.stringify(answer.slice(0, 500))}`);
 	}
-	if (!response.ok) fail(`${href} answered ${response.error.kind}: ${response.error.message}`);
-	if (response.result.kind !== "resource" || !response.result.content.includes(SMOKE_TEXT)) {
-		fail(`${href} answered without the session's message: ${answer.slice(0, 500)}`);
+	if (!response.ok) fail(`smoke query answered ${response.error.kind}: ${response.error.message}`);
+	if (response.result.kind !== "sqlRows" || response.result.rows.length !== 1 || response.result.rows[0]?.text !== SMOKE_TEXT) {
+		fail(`smoke query answered without the session's message: ${answer.slice(0, 500)}`);
 	}
-	process.stdout.write(
-		`${engine} read answered ${href} with a ${response.result.content.length}-character timeline holding "${SMOKE_TEXT}"\n`,
-	);
+	process.stdout.write(`${engine} query answered with 1 indexed row holding "${SMOKE_TEXT}"\n`);
 }
 
-/** Runs `engine read` on the request for `href` over a one-session sessions directory that is removed afterwards. */
-function smokeRead(engine: string, protocolVersion: number, href: string): Bun.SyncSubprocess<"pipe", "pipe"> {
-	const sessionsDir = mkdtempSync(path.join(os.tmpdir(), "omp-sessions-smoke-"));
+function smokeQuery(engine: string, protocolVersion: number): Bun.SyncSubprocess<"pipe", "pipe"> {
+	const rootDir = mkdtempSync(path.join(os.tmpdir(), "omp-sessions-smoke-"));
 	try {
+		const sessionsDir = path.join(rootDir, "sessions");
+		const cacheDir = path.join(rootDir, "cache");
 		const bucket = path.join(sessionsDir, "--smoke--");
-		mkdirSync(bucket);
+		mkdirSync(bucket, { recursive: true });
 		const header = { type: "session", version: 3, id: SMOKE_SID, timestamp: "2026-01-01T00:00:00.000Z", cwd: "/smoke" };
 		const message = {
 			type: "message",
@@ -164,14 +158,14 @@ function smokeRead(engine: string, protocolVersion: number, href: string): Bun.S
 		const request: Request = {
 			id: 1,
 			protocol: protocolVersion,
-			context: { sessionsDir, hereDir: bucket, cacheDir: "", cwd: sessionsDir },
-			op: "resolve",
-			url: { href, host: SMOKE_SID, pathname: "/timeline", search: "" },
-			skipDirectoryListing: false,
+			context: { sessionsDir, hereDir: bucket, cacheDir, cwd: "/smoke" },
+			op: "sql",
+			query: "SELECT text FROM src.events WHERE kind = 'user'",
+			from: { sids: [SMOKE_SID] },
 		};
-		return Bun.spawnSync([engine, "read"], { stdin: Buffer.from(`${JSON.stringify(request)}\n`), stdout: "pipe", stderr: "pipe" });
+		return Bun.spawnSync([engine, "query"], { stdin: Buffer.from(`${JSON.stringify(request)}\n`), stdout: "pipe", stderr: "pipe" });
 	} finally {
-		rmSync(sessionsDir, { recursive: true, force: true });
+		rmSync(rootDir, { recursive: true, force: true });
 	}
 }
 

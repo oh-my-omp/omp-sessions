@@ -1,21 +1,3 @@
-//! `omp-sessions-engine query`: the query process of one omp session
-//! (decision §3). It holds one in-memory DuckDB database for the process's
-//! life, so the tables, views and macros a caller creates in schema `main`
-//! stay between calls; schema `src` belongs to the call that builds it.
-//!
-//! Requests run one at a time, in arrival order, on a worker thread; this
-//! thread keeps reading stdin so a `cancel` frame can interrupt the request it
-//! names while it runs. A cancelled request answers `aborted` and the process
-//! keeps serving. When stdin closes, the requests already read are answered,
-//! then the database closes and the spill directory is removed before the
-//! process exits.
-//!
-//! The database is configured as the TypeScript `openEngine` configured it:
-//! `memory_limit` 4 GB, spilling into a private temporary directory, SQL
-//! statements may read only below the sessions directory and write no file
-//! (`allowed_directories`, `enable_external_access` off, extension
-//! auto-install and auto-load off), then `lock_configuration`.
-
 pub mod run;
 pub mod sources;
 
@@ -30,38 +12,39 @@ use tempfile::TempDir;
 
 use crate::duck::{Duck, DuckError, Interrupter};
 use crate::error::{EngineError, ErrorKind, Result};
+use crate::index::Index;
 use crate::metrics;
 use crate::ops::{Answer, Parsed};
 use crate::protocol::{Cancel as CancelFrame, Context, Op, Reply, Request, Response};
 
-/// Rows one `sql` call returns when it names no `limit`.
 const SQL_LIMIT: u64 = 1000;
-/// The most rows one `sql` call may ask for.
 const SQL_LIMIT_MAX: u64 = 100_000;
-/// The most memory the database holds; tables, joins and sorts past it spill to disk.
 const MEMORY_LIMIT: &str = "4GB";
 
-/// The database of this query process and the directory it spills into.
 pub struct Database {
 	pub duck: Duck,
-	/// Removed when the database is dropped.
 	pub spill: TempDir,
-	/// omp's sessions root, the one directory SQL may read below.
 	pub sessions_dir: String,
+	pub cache_dir: String,
 }
 
 impl Database {
-	fn open(context: &Context) -> Result<Database> {
+	pub(crate) fn open(context: &Context) -> Result<Database> {
 		let spill = tempfile::Builder::new()
 			.prefix("omp-sessions-duckdb-")
 			.tempdir()
 			.map_err(|error| EngineError::new(ErrorKind::Io, format!("could not create the spill directory: {error}")))?;
 		let duck = Duck::open().map_err(query_failed)?;
 		let sessions = format!("{}/", context.sessions_dir.trim_end_matches('/'));
+		let mut allowed = vec![sources::literal(&sessions)];
+		if let Some(index) = Index::of(context)? {
+			let index_root = format!("{}/", index.root().to_string_lossy().trim_end_matches('/'));
+			allowed.push(sources::literal(&index_root));
+		}
 		let settings = [
 			format!("SET memory_limit = {}", sources::literal(MEMORY_LIMIT)),
 			format!("SET temp_directory = {}", sources::literal(&spill.path().to_string_lossy())),
-			format!("SET allowed_directories = [{}]", sources::literal(&sessions)),
+			format!("SET allowed_directories = [{}]", allowed.join(", ")),
 			"SET autoinstall_known_extensions = false".to_owned(),
 			"SET autoload_known_extensions = false".to_owned(),
 			"SET enable_external_access = false".to_owned(),
@@ -70,7 +53,12 @@ impl Database {
 		for setting in settings {
 			duck.run(&setting).map_err(query_failed)?;
 		}
-		Ok(Database { duck, spill, sessions_dir: context.sessions_dir.clone() })
+		Ok(Database {
+			duck,
+			spill,
+			sessions_dir: context.sessions_dir.clone(),
+			cache_dir: context.cache_dir.clone(),
+		})
 	}
 }
 
@@ -78,21 +66,16 @@ fn query_failed(error: DuckError) -> EngineError {
 	EngineError::new(ErrorKind::QueryFailed, error.message)
 }
 
-/// What the stdin thread and the worker share.
 #[derive(Default)]
 struct State {
-	/// The request the worker is running.
 	running: Option<u64>,
-	/// Requests read but not yet started.
 	queued: HashSet<u64>,
-	/// Requests a `cancel` frame named while queued or running.
 	cancelled: HashSet<u64>,
-	/// Interrupts the database once it is open.
 	interrupter: Option<Interrupter>,
 }
 
 #[derive(Default)]
-struct Control {
+pub(crate) struct Control {
 	state: Mutex<State>,
 }
 
@@ -101,7 +84,6 @@ impl Control {
 		self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 
-	/// Cancels request `id`: interrupts it when it runs, marks it when it waits.
 	fn cancel(&self, id: u64) {
 		let mut state = self.lock();
 		if state.running == Some(id) {
@@ -115,18 +97,21 @@ impl Control {
 	}
 }
 
-/// One request's view of cancellation.
 pub struct Cancel {
 	control: Arc<Control>,
 	id: u64,
 }
 
 impl Cancel {
+	#[cfg(test)]
+	pub(crate) fn new(control: Arc<Control>, id: u64) -> Self {
+		Self { control, id }
+	}
+
 	pub fn is_cancelled(&self) -> bool {
 		self.control.lock().cancelled.contains(&self.id)
 	}
 
-	/// `aborted` once the request was cancelled; long Rust-side work calls this between steps.
 	pub fn check(&self) -> Result<()> {
 		if self.is_cancelled() { Err(aborted(self.id)) } else { Ok(()) }
 	}
@@ -136,25 +121,18 @@ fn aborted(id: u64) -> EngineError {
 	EngineError::new(ErrorKind::Aborted, format!("request {id} was cancelled"))
 }
 
-/// A DuckDB error of a request: `aborted` when the request was cancelled
-/// (DuckDB then reports the interrupt), else `query_failed` with DuckDB's text.
 pub fn failed(error: DuckError, cancel: &Cancel) -> EngineError {
 	if error.interrupted || cancel.is_cancelled() { aborted(cancel.id) } else { query_failed(error) }
 }
 
-/// What the stdin thread hands the worker.
 enum Job {
 	Request(Box<Request>),
 	Invalid(Answer),
 }
 
-/// Answers one `sql` or `export` request on the database, opening it on first use.
-fn handle(database: &mut Option<Database>, control: &Control, request: &Request, cancel: &Cancel) -> Result<Reply> {
+pub(crate) fn handle(database: &mut Option<Database>, control: &Control, request: &Request, cancel: &Cancel) -> Result<Reply> {
 	let (query, from, tables, params) = match &request.op {
 		Op::Sql { query, from, tables, params, .. } | Op::Export { query, from, tables, params, .. } => (query, from, tables, params),
-		other => {
-			return Err(EngineError::bad_request(format!("{} runs in a read process (omp-sessions-engine read), not in the query process", other.name())));
-		}
 	};
 	let params = run::Bindings::parse(params.as_ref())?;
 	let limit = match &request.op {
@@ -165,7 +143,7 @@ fn handle(database: &mut Option<Database>, control: &Control, request: &Request,
 			}
 			limit as usize
 		}
-		_ => 0,
+		Op::Export { .. } => 0,
 	};
 	if database.is_none() {
 		let opened = Database::open(&request.context)?;
@@ -173,9 +151,9 @@ fn handle(database: &mut Option<Database>, control: &Control, request: &Request,
 		*database = Some(opened);
 	}
 	let Some(database) = database.as_ref() else { return Err(EngineError::new(ErrorKind::QueryFailed, "the database is not open")) };
-	let outcome = sources::build(&database.duck, from.as_ref(), tables.as_ref(), query, &request.context, cancel).and_then(|()| match &request.op {
+	let outcome = sources::build(&database.duck, from.as_ref(), tables.as_deref(), query, &request.context, cancel).and_then(|()| match &request.op {
 		Op::Export { path, format, .. } => run::export(database, query, params.as_ref(), path, *format, cancel),
-		_ => run::run_sql(&database.duck, query, params.as_ref(), limit, cancel),
+		Op::Sql { .. } => run::run_sql(&database.duck, query, params.as_ref(), limit, cancel),
 	});
 	sources::drop(&database.duck);
 	outcome
@@ -190,7 +168,6 @@ fn worker(jobs: mpsc::Receiver<Job>, control: Arc<Control>) -> ExitCode {
 		if writeln!(stdout, "{frame}").and_then(|()| stdout.flush()).is_err() {
 			return false;
 		}
-		// The log line is best effort: a closed stderr must not fail the request.
 		let _ = writeln!(stderr, "{}", metrics::log_line(answer.op, answer.id, ms));
 		true
 	};
@@ -226,12 +203,10 @@ fn worker(jobs: mpsc::Receiver<Job>, control: Arc<Control>) -> ExitCode {
 			return ExitCode::FAILURE;
 		}
 	}
-	// Dropping the database closes DuckDB and removes the spill directory.
 	drop(database);
 	ExitCode::SUCCESS
 }
 
-/// Serves request frames from stdin until it closes.
 pub fn serve() -> ExitCode {
 	let control = Arc::new(Control::default());
 	let (jobs, received) = mpsc::channel::<Job>();
@@ -245,7 +220,6 @@ pub fn serve() -> ExitCode {
 			continue;
 		}
 		if Parsed::is_cancel(&line) {
-			// A malformed cancel frame names no request to cancel.
 			if let Ok(frame) = serde_json::from_str::<CancelFrame>(&line) {
 				control.cancel(frame.id);
 			}
@@ -254,7 +228,7 @@ pub fn serve() -> ExitCode {
 		let job = match Parsed::of(&line) {
 			Parsed::Request(request) => {
 				control.lock().queued.insert(request.id);
-				Job::Request(Box::new(request))
+				Job::Request(request)
 			}
 			Parsed::Invalid(answer) => Job::Invalid(answer),
 		};

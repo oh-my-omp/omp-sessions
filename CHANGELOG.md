@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Retired the `sessions://` URL scheme and all `read`/`grep`/`glob` extensions (`help://read/urls` grammar, timeline rendering, `jq`, grep tree, and `omp-sessions-engine read`), leaving everyday session discovery, search, and reading to omp's native `archive` and `session://`; removed the `url` columns and `sessions://` reference rewriting from `src.sessions`, `src.transcripts`, and `src.events`, and bumped the wire protocol to version 2
+- Aligned `session_query` scope parameters with native `archive`: replaced `from`, `agents`, and `agent_scope` with `project` (omitted = current project, `"*"` = all projects, or a project path), `sids` (ids, prefixes, or `.jsonl` file paths), `subagents` (default `true`), and `since`/`until` file-level time pruning
+
+### Added
+
+- Added an on-demand `tool_result` bridge on `read help://eval/archive` that injects concise escalation context pointing to `tool.session_query` and `help://session_query/sql` without adding always-on system prompt noise
+- Replaced the per-file binary cold cache with a persistent, lock-free ZSTD Parquet columnar index under `~/.omp/agent/cache/omp-sessions/index-v1/` (incremental per-transcript shards plus automatic monthly compaction for cold past months) so DuckDB serves `src.events` via `read_parquet` with column projection and row-group zone-map pruning
+- Promoted analytical columns on `src.events` and `src.transcripts` (`dur_ms`, `model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_total`) and exposed real disk paths (`file`, `artifacts_dir`, `local_dir`) on `src.sessions`
+
 ## [0.5.1] - 2026-12-06
 
 ### Changed

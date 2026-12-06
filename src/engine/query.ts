@@ -1,24 +1,11 @@
-// Query processes (decisions §3, §17): one per omp session, started by its first
-// `sql` or `export` call, holding the DuckDB database whose `main` keeps the
-// caller's tables, views and macros between calls. It ends at session_switch,
-// session_shutdown, or when a call arrives under another session id: the shell
-// cancels what is still running, closes stdin, and terminates the process tree
-// if it has not exited within 5 s. Calls run in arrival order in the engine;
-// an aborted call sends a `cancel` frame and the engine answers it `aborted`.
-// A process that exits unexpectedly fails its in-flight calls with
-// `engine_exited`, and the next call starts a new process; when no call was in
-// flight, the next call fails with `engine_exited` and the one after it starts
-// a new process.
 import { ptree } from "@oh-my-pi/pi-utils";
 import { engineBinary } from "./binary.ts";
 import { aborted, EngineFailure } from "./failure.ts";
 import { forwardLog, type Logger, parseResponse, replyOf, requestFrame } from "./frames.ts";
 import type { Cancel, Context, Op, Reply, Response } from "./protocol.ts";
-import { exitDescription } from "./read.ts";
 
 export type QueryOp = Extract<Op, { op: "sql" | "export" }>;
 
-/** How long a closing process may take to finish before its tree is terminated. */
 const CLOSE_GRACE_MS = 5000;
 
 type Child = ptree.ChildProcess<"pipe">;
@@ -28,7 +15,12 @@ interface Pending {
 	readonly reject: (failure: EngineFailure) => void;
 }
 
-/** Lines of a byte stream, each passed to `line` as it completes. */
+function exitDescription(exitCode: number | null, signal: number | NodeJS.Signals | null): string {
+	if (signal !== null) return `signal ${signal}`;
+	if (exitCode !== null) return `exit code ${exitCode}`;
+	return "unknown status";
+}
+
 async function eachLine(stream: ReadableStream<Uint8Array>, line: (text: string) => void): Promise<void> {
 	const decoder = new TextDecoder();
 	let buffered = "";
@@ -49,7 +41,6 @@ class QueryProcess {
 	readonly #child: Child;
 	readonly #pending = new Map<number, Pending>();
 	#nextId = 1;
-	/** Set once the process has exited: why every later call fails. */
 	#exited: EngineFailure | null = null;
 	readonly #closed: Promise<void>;
 
@@ -124,14 +115,11 @@ class QueryProcess {
 		}
 	}
 
-	/** Cancels what is in flight, closes stdin, and terminates the tree after the grace period; settles once it has exited. */
 	async close(): Promise<void> {
 		for (const id of this.#pending.keys()) this.#cancel(id);
 		try {
 			this.#child.stdin.end();
-		} catch {
-			// Already gone: the exit handling below still settles.
-		}
+		} catch {}
 		const timer = setTimeout(() => this.#child.kill(undefined, 0), CLOSE_GRACE_MS);
 		try {
 			await this.#closed;
@@ -155,7 +143,6 @@ interface Open {
 	readonly process: Promise<QueryProcess>;
 }
 
-/** The query processes of the sessions this extension instance serves; at most one is running. */
 export class QueryProcesses {
 	readonly #logger: Logger;
 	#open: Open | null = null;
@@ -180,19 +167,16 @@ export class QueryProcesses {
 		try {
 			return await process.call(op, context, signal);
 		} finally {
-			// A process that has exited answers no later call: the next one starts a new process.
 			if (process.exited && this.#open === open) this.#open = null;
 		}
 	}
 
-	/** Ends the running process, if any; settles once it has exited. */
 	close(): Promise<void> {
 		const open = this.#open;
 		if (open === null) return Promise.resolve();
 		this.#open = null;
 		return open.process.then(
 			(process) => process.close(),
-			// It never started: the call that awaited it reported the failure.
 			() => undefined,
 		);
 	}

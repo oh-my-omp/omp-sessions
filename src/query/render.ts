@@ -20,7 +20,9 @@ const shownArgs = z.object({
 		.optional()
 		.catch(undefined),
 	sids: z.array(z.string()).optional().catch(undefined),
-	from: z.string().optional().catch(undefined),
+	project: z.string().optional().catch(undefined),
+	since: z.string().optional().catch(undefined),
+	until: z.string().optional().catch(undefined),
 });
 
 type ShownArgs = z.infer<typeof shownArgs>;
@@ -57,8 +59,11 @@ function argsSummary(raw: unknown): string {
 		.filter((part) => part !== "")
 		.join(" ");
 	const target = destination === "" ? "" : `→ ${destination}`;
-	const scope = args?.sids !== undefined && args.sids.length > 0 ? args.sids.map(oneLine).join(",") : oneLine(args?.from ?? "");
-	return [query, target, scope].filter((part) => part !== "").join("  ");
+	const scope = args?.sids !== undefined && args.sids.length > 0 ? args.sids.map(oneLine).join(",") : oneLine(args?.project ?? "");
+	const window = [args?.since ? `since ${oneLine(args.since)}` : "", args?.until ? `until ${oneLine(args.until)}` : ""]
+		.filter((part) => part !== "")
+		.join(" ");
+	return [query, target, scope, window].filter((part) => part !== "").join("  ");
 }
 
 function glyph(outcome: Outcome): JSXNode {

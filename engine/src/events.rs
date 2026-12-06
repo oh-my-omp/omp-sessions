@@ -90,15 +90,47 @@ impl ExecLang {
 	}
 }
 
-/// What every event carries: its entry, content block, timestamp, physical line and turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssistantUsage {
+	pub input_tokens: Option<i64>,
+	pub output_tokens: Option<i64>,
+	pub cache_read_tokens: Option<i64>,
+	pub cache_write_tokens: Option<i64>,
+	pub reasoning_tokens: Option<i64>,
+	pub cost_total: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageTotals {
+	pub input_tokens: i64,
+	pub output_tokens: i64,
+	pub cache_read_tokens: i64,
+	pub cache_write_tokens: i64,
+	pub reasoning_tokens: i64,
+	pub cost_total: f64,
+}
+
+impl UsageTotals {
+	pub fn add(&mut self, usage: &AssistantUsage) {
+		self.input_tokens += usage.input_tokens.unwrap_or(0);
+		self.output_tokens += usage.output_tokens.unwrap_or(0);
+		self.cache_read_tokens += usage.cache_read_tokens.unwrap_or(0);
+		self.cache_write_tokens += usage.cache_write_tokens.unwrap_or(0);
+		self.reasoning_tokens += usage.reasoning_tokens.unwrap_or(0);
+		self.cost_total += usage.cost_total.unwrap_or(0.0);
+	}
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventBase {
 	pub entry: String,
 	pub block: Option<usize>,
 	pub t: String,
 	pub line: u64,
-	/// The turn its entry belongs to (0: before the first prompt).
 	pub turn: u32,
+	pub model: Option<String>,
+	pub provider: Option<String>,
+	pub usage: Option<AssistantUsage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,9 +183,7 @@ pub struct SessionEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionMeta {
-	/// The root session's full id.
 	pub sid: String,
-	/// The subagent id, or "" for the root session.
 	pub agent: String,
 	pub file: PathBuf,
 	pub cwd: String,
@@ -163,6 +193,7 @@ pub struct SessionMeta {
 	pub leaf: Option<String>,
 	pub entries: usize,
 	pub on_branch: usize,
+	pub usage: UsageTotals,
 	pub stats: ScanStats,
 }
 
@@ -207,27 +238,8 @@ pub struct SessionIndex {
 	collector: Collector,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntrySelector {
-	Id(String),
-	/// A physical line number, 1-based.
-	Line(u64),
-}
-
-/// One entry in detail (any branch).
-#[derive(Clone, Debug, PartialEq)]
-pub struct EntryDetail {
-	pub line: u64,
-	pub record: Value,
-	/// For a tool result: the assistant's toolCall block.
-	pub call: Option<Value>,
-	/// For a tool result: the `tool_execution_start` record.
-	pub start: Option<Value>,
-}
-
 const SPEECH: usize = 1 << 20;
 const ARG: usize = 64 * 1024;
-const DETAIL_CAP: usize = 2 << 20;
 const FIRST_LINE_MAX: usize = 160;
 
 static ID: Policy = scalar(512);
@@ -271,8 +283,20 @@ static ENTRY_DATA: Policy = keys(&[
 ]);
 static FILE_ITEM: Policy = keys(&[("path", &ID)]);
 static FILES: Policy = each(&FILE_ITEM, 200);
+static USAGE_COST: Policy = keys(&[("total", &FLAG)]);
+static USAGE: Policy = keys(&[
+	("input", &FLAG),
+	("output", &FLAG),
+	("cacheRead", &FLAG),
+	("cacheWrite", &FLAG),
+	("reasoningTokens", &FLAG),
+	("cost", &USAGE_COST),
+]);
 static TIMELINE_MESSAGE: Policy = keys(&[
 	("role", &ID),
+	("model", &ID),
+	("provider", &ID),
+	("usage", &USAGE),
 	("content", &TIMELINE_CONTENT),
 	("toolCallId", &ID),
 	("toolName", &ID),
@@ -423,28 +447,6 @@ static SKELETON: Policy = keys(&[
 	("message", &SKELETON_MESSAGE),
 ]);
 
-/// What `load_entry`'s index pass reads: ids, a toolCall block's id, a tool
-/// result's call id and a tool start's call id.
-static INDEX_DATA: Policy = keys(&[("toolCallId", &ID)]);
-static INDEX_BLOCK: Policy = keys(&[("type", &ID), ("id", &ID)]);
-static INDEX_CONTENT: Policy = each(&INDEX_BLOCK, usize::MAX);
-static INDEX_MESSAGE: Policy = keys(&[("role", &ID), ("toolCallId", &ID), ("content", &INDEX_CONTENT)]);
-static INDEX: Policy = keys(&[
-	("type", &ID),
-	("id", &ID),
-	("customType", &ID),
-	("data", &INDEX_DATA),
-	("message", &INDEX_MESSAGE),
-]);
-
-/// The detail projection of one record: everything kept except the signature
-/// and provider blobs, strings capped at 2 MiB, containers at 5000 children.
-static DETAIL: Policy = Policy::Keep(Keep {
-	cap: DETAIL_CAP,
-	max_items: 5000,
-	child: Child::SameExcept(&["thinkingSignature", "textSignature", "providerPayload"]),
-});
-
 /// `str` of the TypeScript scanner helpers: a plain string, or a clipped
 /// string's captured prefix.
 fn strv(value: Option<&Value>) -> Option<&str> {
@@ -570,45 +572,6 @@ fn first_line(value: Option<&Text>) -> String {
 		format!("{}…", utf16_prefix(flat, FIRST_LINE_MAX - 1))
 	} else {
 		flat.to_string()
-	}
-}
-
-static ARTIFACT_REF: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"(?-u:\b)artifact://([0-9]+)").expect("static regex"));
-static AGENT_REF: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"(?-u:\b)(?:agent|history)://([A-Za-z0-9_.-]+)").expect("static regex"));
-static LOCAL_REF: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r#"(?-u:\b)local://([^\s\x{FEFF})\]`'"<>]+)"#).expect("static regex"));
-
-/// Rewrites references to the owning session's resources into sessions:// URLs.
-pub fn rewrite_refs(text: &str, sid: &str) -> String {
-	let rewritten = ARTIFACT_REF.replace_all(text, |m: &regex::Captures<'_>| {
-		format!("sessions://{sid}/artifacts/{}", &m[1])
-	});
-	let rewritten = AGENT_REF.replace_all(&rewritten, |m: &regex::Captures<'_>| {
-		let id = &m[1];
-		// The TypeScript `(?!all\b)` lookahead, by hand: a capture starting with
-		// `all` followed by the end or a non-word byte is left alone.
-		if id.starts_with("all")
-			&& (id.len() == 3 || !matches!(id.as_bytes()[3], b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-		{
-			return m[0].to_string();
-		}
-		format!("sessions://{sid}/agents/{id}")
-	});
-	LOCAL_REF
-		.replace_all(&rewritten, |m: &regex::Captures<'_>| format!("sessions://{sid}/local/{}", &m[1]))
-		.into_owned()
-}
-
-/// `rewriteRefs` of one free text; a clipped text keeps its measures.
-fn rewrite_text(value: Text, sid: &str) -> Text {
-	match value {
-		Text::Plain(text) => Text::Plain(rewrite_refs(&text, sid)),
-		Text::Clipped(mut clipped) => {
-			clipped.text = rewrite_refs(&clipped.text, sid);
-			Text::Clipped(clipped)
-		}
 	}
 }
 
@@ -838,7 +801,53 @@ fn message_items(message: &Obj, entry: &str, agent: &str) -> Vec<Item> {
 	}
 }
 
-/// Items of one non-header entry.
+struct EntryBuilt {
+	items: Vec<Item>,
+	model: Option<String>,
+	provider: Option<String>,
+	usage: Option<AssistantUsage>,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn intv(value: Option<&Value>) -> Option<i64> {
+	numv(value).filter(|number| number.is_finite()).map(|number| number as i64)
+}
+
+fn parse_usage(message: &Obj) -> Option<AssistantUsage> {
+	let usage = objv(message.get("usage"))?;
+	let cost = objv(usage.get("cost"));
+	let parsed = AssistantUsage {
+		input_tokens: intv(usage.get("input")),
+		output_tokens: intv(usage.get("output")),
+		cache_read_tokens: intv(usage.get("cacheRead")),
+		cache_write_tokens: intv(usage.get("cacheWrite")),
+		reasoning_tokens: intv(usage.get("reasoningTokens")),
+		cost_total: cost.and_then(|c| numv(c.get("total"))).filter(|n| n.is_finite()),
+	};
+	let any = parsed.input_tokens.is_some()
+		|| parsed.output_tokens.is_some()
+		|| parsed.cache_read_tokens.is_some()
+		|| parsed.cache_write_tokens.is_some()
+		|| parsed.reasoning_tokens.is_some()
+		|| parsed.cost_total.is_some();
+	any.then_some(parsed)
+}
+
+fn entry_built(record: &Obj, entry: &str, agent: &str) -> EntryBuilt {
+	let items = entry_items(record, entry, agent);
+	let assistant = if strv(record.get("type")) == Some("message") {
+		objv(record.get("message")).filter(|m| strv(m.get("role")) == Some("assistant"))
+	} else {
+		None
+	};
+	EntryBuilt {
+		items,
+		model: assistant.and_then(|m| strv(m.get("model"))).filter(|s| !s.is_empty()).map(str::to_string),
+		provider: assistant.and_then(|m| strv(m.get("provider"))).filter(|s| !s.is_empty()).map(str::to_string),
+		usage: assistant.and_then(parse_usage),
+	}
+}
+
 fn entry_items(record: &Obj, entry: &str, agent: &str) -> Vec<Item> {
 	match strv(record.get("type")) {
 		Some("message") => {
@@ -1074,36 +1083,6 @@ fn call_event(base: EventBase, call: Call) -> SessionEvent {
 	SessionEvent { base, kind: EventKind::Call { call } }
 }
 
-/// Rewrites the session-resource references of one event's texts.
-fn rewrite_event(event: SessionEvent, sid: &str) -> SessionEvent {
-	let SessionEvent { base, kind } = event;
-	let kind = match kind {
-		EventKind::User { text, injected } => EventKind::User { text: rewrite_text(text, sid), injected },
-		EventKind::Developer { text } => EventKind::Developer { text: rewrite_text(text, sid) },
-		EventKind::Thinking { text } => EventKind::Thinking { text: rewrite_text(text, sid) },
-		EventKind::Say { text } => EventKind::Say { text: rewrite_text(text, sid) },
-		EventKind::IrcIn { from, to, text } => EventKind::IrcIn { from, to, text: rewrite_text(text, sid) },
-		EventKind::Subresult { id, agent, status, duration, text } => {
-			EventKind::Subresult { id, agent, status, duration, text: rewrite_text(text, sid) }
-		}
-		EventKind::IrcOut { to, text, call } => EventKind::IrcOut { to, text: rewrite_text(text, sid), call },
-		EventKind::Dispatch { call, context, children } => EventKind::Dispatch {
-			call,
-			context: context.map(|text| rewrite_text(text, sid)),
-			children: children
-				.into_iter()
-				.map(|mut child| {
-					child.task = rewrite_text(child.task, sid);
-					child
-				})
-				.collect(),
-		},
-		same @ (EventKind::Call { .. } | EventKind::Exec { .. } | EventKind::Marker { .. }) => same,
-	};
-	SessionEvent { base, kind }
-}
-
-/// A journal node as the leaf replay and branch walk see it.
 #[derive(Debug)]
 struct IndexNode {
 	id: String,
@@ -1284,6 +1263,7 @@ pub fn index_session(file: &Path, sid: &str, agent: &str) -> Result<SessionIndex
 			leaf,
 			entries: nodes.len(),
 			on_branch: branch_nodes.len(),
+			usage: UsageTotals::default(),
 			stats,
 		},
 		branch,
@@ -1301,11 +1281,7 @@ struct Planned {
 	emit: bool,
 }
 
-/// The build pass: events of the branch entries `build` asks for, in branch
-/// order, projected as it says. Entries that yield nothing are never read;
-/// entries that may carry subagent results are always built in full so
-/// duplicates are dropped exactly as over the whole branch.
-pub fn build_events(index: &SessionIndex, build: &dyn Fn(&BranchEntry) -> Build) -> Result<Vec<SessionEvent>> {
+pub fn build_events(index: &SessionIndex, build: &dyn Fn(&BranchEntry) -> Build) -> Result<(Vec<SessionEvent>, UsageTotals)> {
 	let mut planned: HashMap<u64, Planned> = HashMap::new();
 	for (i, node) in index.nodes.iter().enumerate() {
 		if node.yields == Yield::None {
@@ -1329,7 +1305,7 @@ pub fn build_events(index: &SessionIndex, build: &dyn Fn(&BranchEntry) -> Build)
 	let mut spans: Vec<LineSpan> =
 		index.nodes.iter().filter(|node| planned.contains_key(&node.line)).map(|node| node.span).collect();
 	spans.sort_unstable_by_key(|span| span.start);
-	let mut built: HashMap<u64, Vec<Item>> = HashMap::new();
+	let mut built: HashMap<u64, EntryBuilt> = HashMap::new();
 	if !spans.is_empty() {
 		scan::scan_lines(
 			&index.meta.file,
@@ -1337,7 +1313,7 @@ pub fn build_events(index: &SessionIndex, build: &dyn Fn(&BranchEntry) -> Build)
 			&mut |line| planned.get(&line).map_or(&SKIP, |plan| plan.policy),
 			&mut |record: ScannedRecord| {
 				if let (Some(fields), Some(plan)) = (record.value.as_obj(), planned.get(&record.line)) {
-					built.insert(record.line, entry_items(fields, &index.nodes[plan.node].entry, &index.meta.agent));
+					built.insert(record.line, entry_built(fields, &index.nodes[plan.node].entry, &index.meta.agent));
 				}
 			},
 		)?;
@@ -1345,26 +1321,32 @@ pub fn build_events(index: &SessionIndex, build: &dyn Fn(&BranchEntry) -> Build)
 	Ok(assemble_events(index, &mut built, &planned))
 }
 
-/// Assembles the built items into events in branch order, completing calls and
-/// dropping duplicate subagent results, then rewriting references.
 fn assemble_events(
 	index: &SessionIndex,
-	built: &mut HashMap<u64, Vec<Item>>,
+	built: &mut HashMap<u64, EntryBuilt>,
 	planned: &HashMap<u64, Planned>,
-) -> Vec<SessionEvent> {
+) -> (Vec<SessionEvent>, UsageTotals) {
 	let mut events: Vec<SessionEvent> = Vec::new();
+	let mut totals = UsageTotals::default();
 	let mut seen_results: HashSet<String> = HashSet::new();
 	for node in &index.nodes {
-		let (Some(items), Some(plan)) = (built.remove(&node.line), planned.get(&node.line)) else { continue };
-		for item in items {
+		let (Some(entry_data), Some(plan)) = (built.remove(&node.line), planned.get(&node.line)) else { continue };
+		let mut entry_usage = entry_data.usage;
+		if let Some(usage) = entry_usage.as_ref() {
+			totals.add(usage);
+		}
+		for item in entry_data.items {
 			let base = EventBase {
 				entry: node.entry.clone(),
 				block: item.block(),
 				t: node.t.clone(),
 				line: node.line,
 				turn: node.turn,
+				model: entry_data.model.clone(),
+				provider: entry_data.provider.clone(),
+				usage: None,
 			};
-			let event = match item {
+			let mut event = match item {
 				Item::Call { id, tool, args, .. } => call_event(base, complete_call(id, tool, args, &node.t, &index.collector)),
 				Item::Subresult { id, agent, status, duration, text } => {
 					let key = format!("{id}|{status}|{duration}");
@@ -1382,94 +1364,167 @@ fn assemble_events(
 				Item::Marker { what, detail } => SessionEvent { base, kind: EventKind::Marker { what, detail } },
 			};
 			if plan.emit {
-				events.push(rewrite_event(event, &index.meta.sid));
+				if entry_usage.is_some() {
+					event.base.usage = entry_usage.take();
+				}
+				events.push(event);
 			}
 		}
 	}
-	events
+	(events, totals)
 }
 
-/// Loads one session file as its full active-branch timeline.
 pub fn load_session(file: &Path, sid: &str, agent: &str) -> Result<LoadedSession> {
-	let index = index_session(file, sid, agent)?;
-	let events = build_events(&index, &|_| Build::Full)?;
+	let mut index = index_session(file, sid, agent)?;
+	let (events, usage) = build_events(&index, &|_| Build::Full)?;
+	index.meta.usage = usage;
 	Ok(LoadedSession { meta: index.meta, events })
 }
 
-/// Finds one entry anywhere in the file and projects it in detail; None when absent.
-///
-/// The index pass records the byte spans of the target line, the toolCall line
-/// and the start line; the detail pass then reads only those lines (the
-/// TypeScript does two full passes — same result).
-pub fn load_entry(file: &Path, selector: &EntrySelector) -> Result<Option<EntryDetail>> {
-	let mut call_spans: HashMap<String, LineSpan> = HashMap::new();
-	let mut start_spans: HashMap<String, LineSpan> = HashMap::new();
-	let mut target: Option<(LineSpan, Option<String>)> = None;
-	scan::scan_file(
-		file,
-		&mut |_| &INDEX,
-		&mut |record: ScannedRecord| {
-			let span = LineSpan { line: record.line, start: record.start, end: record.end };
-			let Some(fields) = record.value.as_obj() else { return };
-			let message = objv(fields.get("message"));
-			if let Some(blocks) = message.and_then(|m| m.get("content")).and_then(Value::as_arr) {
-				for block in blocks {
-					if let Some(fields) = objv(Some(block))
-						&& strv(fields.get("type")) == Some("toolCall")
-						&& let Some(id) = strv(fields.get("id"))
-					{
-						call_spans.insert(id.to_string(), span);
-					}
-				}
+fn to_json_value(value: &Value) -> Value {
+	match value {
+		Value::Clipped(clipped) => Value::Str(clipped.marked()),
+		Value::Arr(items) => Value::Arr(items.iter().map(to_json_value).collect()),
+		Value::Obj(obj) => {
+			let mut out = Obj::new();
+			for (key, item) in obj.iter() {
+				out.insert(key, to_json_value(item));
 			}
-			if strv(fields.get("customType")) == Some("tool_execution_start")
-				&& let Some(call_id) = objv(fields.get("data")).and_then(|d| strv(d.get("toolCallId")))
-			{
-				start_spans.insert(call_id.to_string(), span);
+			Value::Obj(out)
+		}
+		scalar => scalar.clone(),
+	}
+}
+
+fn text_json(text: &Text) -> Value {
+	match text {
+		Text::Plain(value) => Value::Str(value.clone()),
+		Text::Clipped(clipped) => Value::Str(clipped.marked()),
+	}
+}
+
+fn opt_string(value: &Option<String>) -> Value {
+	value.as_ref().map_or(Value::Null, |text| Value::Str(text.clone()))
+}
+
+fn num_or_null(value: Option<f64>) -> Value {
+	value.map_or(Value::Null, Value::Num)
+}
+
+fn call_fields(call: &Call) -> Vec<(&'static str, Value)> {
+	vec![
+		("callId", Value::Str(call.id.clone())),
+		("tool", Value::Str(call.tool.clone())),
+		("args", to_json_value(&call.args)),
+		("intent", opt_string(&call.intent)),
+		("status", Value::Str(call.status.name().to_string())),
+		("resultEntry", opt_string(&call.result_entry)),
+		("resultChars", num_or_null(call.result_chars.map(|value| value as f64))),
+		("durMs", num_or_null(call.dur_ms.map(|value| value as f64))),
+	]
+}
+
+fn event_fields(event: &SessionEvent) -> Vec<(&'static str, Value)> {
+	match &event.kind {
+		EventKind::User { text, injected } => {
+			vec![("text", text_json(text)), ("injected", Value::Bool(*injected))]
+		}
+		EventKind::Developer { text } | EventKind::Thinking { text } | EventKind::Say { text } => {
+			vec![("text", text_json(text))]
+		}
+		EventKind::Call { call } => call_fields(call),
+		EventKind::IrcOut { to, text, call } => {
+			let mut fields = call_fields(call);
+			fields.push(("to", Value::Str(to.clone())));
+			fields.push(("text", text_json(text)));
+			fields
+		}
+		EventKind::Dispatch { call, context, children } => {
+			let mut fields = call_fields(call);
+			fields.push(("context", context.as_ref().map_or(Value::Null, text_json)));
+			fields.push((
+				"children",
+				Value::Arr(
+					children
+						.iter()
+						.map(|child| {
+							let mut obj = Obj::new();
+							obj.insert("name", Value::Str(child.name.clone()));
+							obj.insert("agent", Value::Str(child.agent.clone()));
+							obj.insert("task", text_json(&child.task));
+							Value::Obj(obj)
+						})
+						.collect(),
+				),
+			));
+			fields
+		}
+		EventKind::IrcIn { from, to, text } => {
+			vec![("from", Value::Str(from.clone())), ("to", Value::Str(to.clone())), ("text", text_json(text))]
+		}
+		EventKind::Subresult { id, agent, status, duration: span, text } => vec![
+			("id", Value::Str(id.clone())),
+			("agent", Value::Str(agent.clone())),
+			("status", Value::Str(status.clone())),
+			("duration", Value::Str(span.clone())),
+			("text", text_json(text)),
+		],
+		EventKind::Exec { lang, source, status } => vec![
+			("lang", Value::Str(lang.name().to_string())),
+			("source", text_json(source)),
+			("status", Value::Str(status.clone())),
+		],
+		EventKind::Marker { what, detail } => {
+			vec![("what", Value::Str(what.clone())), ("detail", Value::Str(detail.clone()))]
+		}
+	}
+}
+
+pub fn event_records(loaded: &LoadedSession) -> Vec<Obj> {
+	let meta = &loaded.meta;
+	let mut out = Vec::with_capacity(loaded.events.len());
+	for event in &loaded.events {
+		let mut record = Obj::new();
+		record.insert("sid", Value::Str(meta.sid.clone()));
+		record.insert("agent", Value::Str(meta.agent.clone()));
+		record.insert("turn", Value::Num(f64::from(event.base.turn)));
+		record.insert("t", Value::Str(event.base.t.clone()));
+		record.insert("kind", Value::Str(event.kind.name().to_string()));
+		record.insert("entry", Value::Str(event.base.entry.clone()));
+		record.insert("block", event.base.block.map_or(Value::Null, |block| Value::Num(block as f64)));
+		record.insert("line", Value::Num(event.base.line as f64));
+		if let Some(model) = &event.base.model {
+			record.insert("model", Value::Str(model.clone()));
+		}
+		if let Some(provider) = &event.base.provider {
+			record.insert("provider", Value::Str(provider.clone()));
+		}
+		if let Some(usage) = &event.base.usage {
+			if let Some(v) = usage.input_tokens {
+				record.insert("inputTokens", Value::Num(v as f64));
 			}
-			let hit = match selector {
-				EntrySelector::Line(line) => *line == record.line,
-				EntrySelector::Id(id) => strv(fields.get("id")) == Some(id.as_str()),
-			};
-			if hit && target.is_none() {
-				let call_id = if message.and_then(|m| strv(m.get("role"))) == Some("toolResult") {
-					message.and_then(|m| strv(m.get("toolCallId"))).map(str::to_string)
-				} else {
-					None
-				};
-				target = Some((span, call_id));
+			if let Some(v) = usage.output_tokens {
+				record.insert("outputTokens", Value::Num(v as f64));
 			}
-		},
-	)?;
-	let Some((span, call_id)) = target else { return Ok(None) };
-	let call_span = call_id.as_deref().and_then(|id| call_spans.get(id)).copied();
-	let start_span = call_id.as_deref().and_then(|id| start_spans.get(id)).copied();
-	let mut spans: Vec<LineSpan> = [Some(span), call_span, start_span].into_iter().flatten().collect();
-	spans.sort_unstable_by_key(|span| span.start);
-	spans.dedup();
-	let mut records: HashMap<u64, Value> = HashMap::new();
-	scan::scan_lines(
-		file,
-		&spans,
-		&mut |_| &DETAIL,
-		&mut |record: ScannedRecord| {
-			records.insert(record.line, record.value);
-		},
-	)?;
-	let blocks = call_span
-		.and_then(|span| records.get(&span.line))
-		.and_then(|value| objv(Some(value)))
-		.and_then(|record| objv(record.get("message")))
-		.and_then(|message| message.get("content"))
-		.and_then(Value::as_arr);
-	let call = blocks
-		.and_then(|blocks| {
-			blocks.iter().find(|block| objv(Some(*block)).and_then(|b| strv(b.get("id"))) == call_id.as_deref())
-		})
-		.cloned();
-	let record = records.get(&span.line).cloned().unwrap_or(Value::Null);
-	let start = start_span.and_then(|span| records.get(&span.line).cloned());
-	Ok(Some(EntryDetail { line: span.line, record, call, start }))
+			if let Some(v) = usage.cache_read_tokens {
+				record.insert("cacheReadTokens", Value::Num(v as f64));
+			}
+			if let Some(v) = usage.cache_write_tokens {
+				record.insert("cacheWriteTokens", Value::Num(v as f64));
+			}
+			if let Some(v) = usage.reasoning_tokens {
+				record.insert("reasoningTokens", Value::Num(v as f64));
+			}
+			if let Some(v) = usage.cost_total {
+				record.insert("costTotal", Value::Num(v));
+			}
+		}
+		for (key, value) in event_fields(event) {
+			record.insert(key, value);
+		}
+		out.push(record);
+	}
+	out
 }
 
 #[cfg(test)]
@@ -1617,6 +1672,7 @@ mod tests {
 				leaf: Some("e1".to_string()),
 				entries: 1,
 				on_branch: 1,
+				usage: UsageTotals::default(),
 				stats: ScanStats::default(),
 			},
 			branch: vec![BranchEntry { entry: "e1".to_string(), line: 1, t: String::new(), turn: 1 }],
@@ -1631,23 +1687,49 @@ mod tests {
 			duration: "1s".to_string(),
 			text: Text::Plain("out".to_string()),
 		};
-		let mut built = HashMap::from([(1u64, vec![subresult("a"), subresult("a"), subresult("b")])]);
+		let mut built = HashMap::from([(
+			1u64,
+			EntryBuilt {
+				items: vec![subresult("a"), subresult("a"), subresult("b")],
+				model: None,
+				provider: None,
+				usage: None,
+			},
+		)]);
 		let planned = HashMap::from([(1u64, Planned { node: 0, policy: &TIMELINE, emit: true })]);
-		let events = assemble_events(&index, &mut built, &planned);
+		let (events, _) = assemble_events(&index, &mut built, &planned);
 		assert_eq!(events.len(), 2);
 		assert!(events.iter().all(|e| matches!(&e.kind, EventKind::Subresult { .. })));
 	}
 
 	#[test]
-	fn rewrites_session_references() {
-		let out = rewrite_refs("see artifact://12 and agent://worker.1", "s1");
-		assert_eq!(out, "see sessions://s1/artifacts/12 and sessions://s1/agents/worker.1");
-		assert_eq!(rewrite_refs("history://a-b", "s1"), "sessions://s1/agents/a-b");
-		assert_eq!(rewrite_refs("local://notes.md", "s1"), "sessions://s1/local/notes.md");
-		// The broadcast id and anything `all`-boundary is left alone; `all.x` is too.
-		assert_eq!(rewrite_refs("agent://all", "s1"), "agent://all");
-		assert_eq!(rewrite_refs("agent://all.x", "s1"), "agent://all.x");
-		assert_eq!(rewrite_refs("agent://all2", "s1"), "sessions://s1/agents/all2");
+	fn assistant_usage_and_model_attach_without_double_counting_and_preserve_refs() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("2026-12-06T00-00-00-000Z_s1.jsonl");
+		let lines = [
+			r#"{"type":"session","id":"s1","timestamp":"2026-12-06T00:00:00.000Z","cwd":"/w"}"#,
+			r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-06T00:00:01.000Z","message":{"role":"user","content":"see artifact://12 and local://notes.md"}}"#,
+			r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-06T00:00:02.000Z","message":{"role":"assistant","model":"claude-opus-5-5","provider":"anthropic","usage":{"input":10,"output":250,"cacheRead":5000,"cacheWrite":300,"reasoningTokens":80,"cost":{"total":0.065}},"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"running"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}]}}"#,
+		];
+		std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+		let loaded = load_session(&file, "s1", "").unwrap();
+		assert_eq!(loaded.meta.usage.input_tokens, 10);
+		assert_eq!(loaded.meta.usage.output_tokens, 250);
+		assert_eq!(loaded.meta.usage.cache_read_tokens, 5000);
+		assert_eq!(loaded.meta.usage.cache_write_tokens, 300);
+		assert_eq!(loaded.meta.usage.reasoning_tokens, 80);
+		assert!((loaded.meta.usage.cost_total - 0.065).abs() < 1e-12);
+		let EventKind::User { text, .. } = &loaded.events[0].kind else { panic!("user event") };
+		assert_eq!(text.shown(), "see artifact://12 and local://notes.md");
+		let assistant_events = &loaded.events[1..];
+		assert_eq!(assistant_events.len(), 3);
+		for event in assistant_events {
+			assert_eq!(event.base.model.as_deref(), Some("claude-opus-5-5"));
+			assert_eq!(event.base.provider.as_deref(), Some("anthropic"));
+		}
+		assert!(assistant_events[0].base.usage.is_some());
+		assert!(assistant_events[1].base.usage.is_none());
+		assert!(assistant_events[2].base.usage.is_none());
 	}
 
 	#[test]

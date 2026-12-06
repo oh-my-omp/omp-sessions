@@ -2,7 +2,6 @@
 // its error frames, and the two only the shell can observe.
 import type { ErrorKind } from "./protocol.ts";
 
-/** Every kind a `sessions://` read or a `session_query` call can fail with. */
 export type FailureKind = ErrorKind | "engine_unavailable" | "engine_exited";
 
 /** Why the shell has no engine binary to run (decision §18). */

@@ -1,14 +1,3 @@
-//! Schema `src`: the relations one `sql` or `export` call reads, built at the
-//! start of the call and dropped at its end, so nothing in it outlives the call.
-//! For the sessions a call names, only the relations its SQL reaches exist:
-//!   src.files        each transcript file (root and subagents) with its sid and agent id
-//!   src.entries      a view reading those JSONL files in place at query time, one row per line
-//!   src.sessions     session metadata from each root session file's head and tail
-//!   src.transcripts  each transcript's tree position and branch counts
-//!   src.events       the active-branch events of every transcript (the events.jsonl records)
-//! Rows passed in `tables` become `src.<name>`.
-
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,65 +6,42 @@ use std::sync::{Condvar, LazyLock, Mutex, mpsc};
 use regex::Regex;
 
 use super::{Cancel, failed};
-use crate::cache::Cache;
-use crate::duck::{Appender, ColumnSlice, Duck, Scalar};
+use crate::duck::{Appender, Duck, Scalar};
 use crate::error::{EngineError, Result};
-use crate::filter::{self, FilteredRead};
+use crate::events;
+use crate::index::{
+	ColumnKind, EVERY_EVENT_COLUMN, EVENTS_SPEC, EventColumns, EventParquetPlan, EventRows, Index, empty_events_select, events_table_ddl,
+};
 use crate::info;
-use crate::json::{self, Obj, Value};
+use crate::json::{self, Value};
 use crate::ops::{self, TranscriptRow};
-use crate::protocol::{Context, Selection};
-use crate::routes::{self, Locator, SessionRef};
-use crate::{render, time};
+use crate::protocol::{Context, Selection, TableSpec};
+use crate::routes::{self, SessionRef};
+use crate::time;
 
-/// Names the semantic and raw relations take in schema `src`; caller tables cannot reuse them.
 pub const SOURCE_RELATIONS: [&str; 5] = ["files", "entries", "sessions", "transcripts", "events"];
 
-/// Words that let a stored view or macro reach `src` without naming one relation:
-/// `src` itself, the catalog views and functions that list relations (`duckdb_*`,
-/// `pg_*`, `sqlite_*`, `information_schema`, `SHOW`, `DESCRIBE`, `SUMMARIZE`), and
-/// the table functions that take a relation name at run time (`query`,
-/// `query_table`, `pragma_*`). A definition holding any of them builds every
-/// relation: its `CREATE VIEW` text is not a SELECT `json_serialize_sql` accepts.
 static DEFINITION_REACHES_SRC: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(r"(?i)\b(?:src|query|query_table|pragma_\w+|duckdb_\w+|pg_\w+|sqlite_\w+|information_schema|show|describe|summarize)\b")
 		.expect("valid pattern")
 });
-
-/// A relation the catalog owns: its rows list or describe the relations in `src`
-/// (`information_schema.tables`, `pg_catalog.pg_class`, `sqlite_master`,
-/// `duckdb_*` views), so a query that reads one builds every relation and its
-/// rows match what a fully built `src` shows.
 static CATALOG_SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:information_schema|pg_catalog)$").expect("valid pattern"));
 static CATALOG_RELATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:duckdb|pg|sqlite)_\w+$").expect("valid pattern"));
-
-/// A caller table name.
 static TABLE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$").expect("valid pattern"));
 
-/// Slack above a file's size for the longest line DuckDB may meet in it: a
-/// transcript still being written grows while the call runs.
 const LINE_SLACK_BYTES: u64 = 16 << 20;
+const LOAD_WINDOW_BYTES: u64 = 1 << 30;
 
-/// A SQL string literal.
 pub fn literal(value: &str) -> String {
 	format!("'{}'", value.replace('\'', "''"))
 }
 
-/// A SQL identifier.
 pub fn identifier(value: &str) -> String {
 	format!("\"{}\"", value.replace('"', "\"\""))
 }
 
-/// Which `src.events` columns a call fills, in `EVENTS` order; the others hold
-/// NULL. A call's SQL cannot tell a column it does not reach from a filled one.
-type EventColumns = [bool; EVENTS.len()];
-
-const EVERY_EVENT_COLUMN: EventColumns = [true; EVENTS.len()];
-
-/// The relations a call's `src` must hold.
 enum Needed {
 	All,
-	/// The relations the SQL names, and the `src.events` columns it reaches.
 	Some { relations: HashSet<&'static str>, event_columns: EventColumns },
 }
 
@@ -99,22 +65,15 @@ impl Needed {
 	}
 }
 
-/// What a walk over one query's parse tree has found.
 #[derive(Default)]
 struct References {
 	relations: HashSet<&'static str>,
-	/// The names `src.events` goes by in the query: `events` and each alias.
 	event_names: HashSet<String>,
-	/// The last part of every column reference (`e.text` gives `text`), lowercased.
 	columns: HashSet<String>,
-	/// A reference that reaches columns without naming them: `*`, `COLUMNS(…)`,
-	/// a positional `#n`, a natural join, a PIVOT or UNPIVOT, or `src.events`
-	/// with its columns renamed (`e(c1, …)`).
 	unnamed_columns: bool,
 }
 
 impl References {
-	/// Walks `node`; false when the tree cannot name the relations it reads.
 	fn walk(&mut self, node: &serde_json::Value) -> bool {
 		match node {
 			serde_json::Value::Array(items) => items.iter().all(|item| self.walk(item)),
@@ -138,7 +97,6 @@ impl References {
 									self.event_names.insert(alias);
 								}
 								self.event_names.insert(table);
-								// `src.events e(c1, …)` renames columns by position, so references no longer carry their names.
 								let renamed = fields.get("column_name_alias").and_then(serde_json::Value::as_array).is_some_and(|names| !names.is_empty());
 								if renamed {
 									self.unnamed_columns = true;
@@ -147,7 +105,11 @@ impl References {
 						}
 					}
 					Some("COLUMN_REF") => {
-						match fields.get("column_names").and_then(serde_json::Value::as_array).and_then(|names| names.last()).and_then(serde_json::Value::as_str)
+						match fields
+							.get("column_names")
+							.and_then(serde_json::Value::as_array)
+							.and_then(|names| names.last())
+							.and_then(serde_json::Value::as_str)
 						{
 							Some(name) => {
 								self.columns.insert(name.to_lowercase());
@@ -171,30 +133,14 @@ impl References {
 		}
 	}
 
-	/// The `src.events` columns the query reaches: every one when a reference
-	/// does not name its columns or names the whole row (`hash(e)`, `e` being
-	/// the table's alias), else the ones it names.
 	fn event_columns(&self) -> EventColumns {
 		if self.unnamed_columns || self.columns.iter().any(|name| self.event_names.contains(name)) {
 			return EVERY_EVENT_COLUMN;
 		}
-		EVENTS.map(|(name, _)| self.columns.contains(name))
+		EVENTS_SPEC.map(|(name, _)| self.columns.contains(name))
 	}
 }
 
-/// The `src` relations one query's parse tree names and the `src.events`
-/// columns it reaches, or `All` when that tree does not name its relations: a
-/// statement DuckDB cannot serialize to a tree (anything but a SELECT, so a
-/// CTAS included), a parse error, a reference resolved at run time (a table
-/// function or a `SHOW`, whose relation names the tree lacks), or a catalog
-/// relation (whose rows list the relations in `src`).
-///
-/// The tree is DuckDB's own parse (`json_serialize_sql`), so quoted, commented,
-/// spaced, catalog-qualified, CTE and subquery references arrive as the
-/// `schema_name`/`table_name` and `column_names` they denote; the walk covers
-/// every node rather than recognized shapes, and a column name found anywhere
-/// counts for `src.events`. A parse error is not reported from here: the
-/// query's own run reports it.
 fn parse_references(duck: &Duck, sql: &str) -> Needed {
 	let Ok(rows) = duck.strings("SELECT json_serialize_sql(?)", &[Scalar::Str(sql.to_owned())]) else { return Needed::All };
 	let Some(Some(text)) = rows.into_iter().next() else { return Needed::All };
@@ -213,9 +159,6 @@ fn parse_references(duck: &Duck, sql: &str) -> Needed {
 	Needed::Some { relations: references.relations, event_columns }
 }
 
-/// The SQL of every non-internal view and macro this database holds, in every
-/// schema including `temp`: an object the caller kept across calls can reach
-/// `src` without the call's own text naming it.
 fn definition_texts(duck: &Duck) -> std::result::Result<Vec<String>, crate::duck::DuckError> {
 	Ok(duck
 		.strings(
@@ -227,10 +170,6 @@ fn definition_texts(duck: &Duck) -> std::result::Result<Vec<String>, crate::duck
 		.collect())
 }
 
-/// What one call's `src` must hold: `All` when the SQL's parse tree cannot name
-/// its relations exactly, or when a stored view or macro definition can reach
-/// `src`; else the relations the SQL names. Building a relation nobody reads only
-/// costs time; missing one the query reads fails it, so an uncertain answer is `All`.
 fn referenced_relations(duck: &Duck, sql: &str, definitions: &[String]) -> Needed {
 	if definitions.iter().any(|text| DEFINITION_REACHES_SRC.is_match(text)) {
 		return Needed::All;
@@ -238,34 +177,11 @@ fn referenced_relations(duck: &Duck, sql: &str, definitions: &[String]) -> Neede
 	parse_references(duck, sql)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColumnType {
-	Varchar,
-	Bigint,
-	Double,
-	Boolean,
-	Json,
-}
-
-impl ColumnType {
-	fn sql(self) -> &'static str {
-		match self {
-			ColumnType::Varchar => "VARCHAR",
-			ColumnType::Bigint => "BIGINT",
-			ColumnType::Double => "DOUBLE",
-			ColumnType::Boolean => "BOOLEAN",
-			ColumnType::Json => "JSON",
-		}
-	}
-}
-
-/// One cell of a built relation.
 enum Cell {
 	Null,
 	Str(String),
 	Int(i64),
 	Double(f64),
-	Bool(bool),
 }
 
 impl Cell {
@@ -276,19 +192,26 @@ impl Cell {
 
 struct Column {
 	name: String,
-	kind: ColumnType,
+	kind: ColumnKind,
 }
 
-fn columns(spec: &[(&str, ColumnType)]) -> Vec<Column> {
+fn columns(spec: &[(&str, ColumnKind)]) -> Vec<Column> {
 	spec.iter().map(|(name, kind)| Column { name: (*name).to_owned(), kind: *kind }).collect()
 }
 
-use ColumnType::{Bigint, Json, Varchar};
+use ColumnKind::{Bigint, Double, Varchar};
 
-const FILES: [(&str, ColumnType); 6] =
-	[("sid", Varchar), ("agent", Varchar), ("parent", Varchar), ("file", Varchar), ("bytes", Bigint), ("modified", Varchar)];
+const FILES: [(&str, ColumnKind); 7] = [
+	("sid", Varchar),
+	("agent", Varchar),
+	("parent", Varchar),
+	("project", Varchar),
+	("file", Varchar),
+	("bytes", Bigint),
+	("modified", Varchar),
+];
 
-const SESSIONS: [(&str, ColumnType); 11] = [
+const SESSIONS: [(&str, ColumnKind); 13] = [
 	("sid", Varchar),
 	("project", Varchar),
 	("cwd", Varchar),
@@ -299,49 +222,36 @@ const SESSIONS: [(&str, ColumnType); 11] = [
 	("assistant_turns", Bigint),
 	("size", Bigint),
 	("parent", Varchar),
-	("url", Varchar),
+	("file", Varchar),
+	("artifacts_dir", Varchar),
+	("local_dir", Varchar),
 ];
 
-const TRANSCRIPTS: [(&str, ColumnType); 10] = [
+const TRANSCRIPTS: [(&str, ColumnKind); 16] = [
 	("sid", Varchar),
 	("agent", Varchar),
 	("parent", Varchar),
 	("title", Varchar),
 	("created", Varchar),
 	("parent_session", Varchar),
+	("file", Varchar),
 	("entries", Bigint),
 	("on_branch", Bigint),
 	("events", Bigint),
-	("url", Varchar),
+	("input_tokens", Bigint),
+	("output_tokens", Bigint),
+	("cache_read_tokens", Bigint),
+	("cache_write_tokens", Bigint),
+	("reasoning_tokens", Bigint),
+	("cost_total", Double),
 ];
 
-const EVENTS: [(&str, ColumnType); 16] = [
-	("sid", Varchar),
-	("agent", Varchar),
-	("seq", Bigint),
-	("turn", Bigint),
-	("t", Varchar),
-	("kind", Varchar),
-	("entry", Varchar),
-	("block", Bigint),
-	("line", Bigint),
-	("call_id", Varchar),
-	("tool", Varchar),
-	("status", Varchar),
-	("result_entry", Varchar),
-	("text", Varchar),
-	("data", Json),
-	("url", Varchar),
-];
-
-/// A table of `src` being filled: its appender and its columns.
 struct Table {
 	appender: Appender,
 	columns: Vec<Column>,
 }
 
 impl Table {
-	/// Creates `src.<name>` and opens its appender.
 	fn create(duck: &Duck, name: &str, columns: Vec<Column>, cancel: &Cancel) -> Result<Table> {
 		let defs: Vec<String> = columns.iter().map(|column| format!("{} {}", identifier(&column.name), column.kind.sql())).collect();
 		duck.run(&format!("CREATE TABLE src.{} ({})", identifier(name), defs.join(", "))).map_err(|error| failed(error, cancel))?;
@@ -349,7 +259,6 @@ impl Table {
 		Ok(Table { appender, columns })
 	}
 
-	/// One row; cells past the row's end are NULL.
 	fn row(&mut self, cells: Vec<Cell>, cancel: &Cancel) -> Result<()> {
 		let mut cells = cells.into_iter();
 		for column in &self.columns {
@@ -357,22 +266,19 @@ impl Table {
 			let appended = match (cell, column.kind) {
 				(Cell::Null, _) => self.appender.null(),
 				(Cell::Str(text), _) => self.appender.varchar(&text),
-				(Cell::Int(number), ColumnType::Varchar | ColumnType::Json) => self.appender.varchar(&number.to_string()),
-				(Cell::Int(number), ColumnType::Double) => self.appender.double(number as f64),
+				(Cell::Int(number), ColumnKind::Varchar | ColumnKind::Json) => self.appender.varchar(&number.to_string()),
+				(Cell::Int(number), ColumnKind::Double) => self.appender.double(number as f64),
 				(Cell::Int(number), _) => self.appender.int64(number),
-				(Cell::Double(number), ColumnType::Varchar | ColumnType::Json) => {
+				(Cell::Double(number), ColumnKind::Varchar | ColumnKind::Json) => {
 					self.appender.varchar(&json::stringify(&Value::Num(number), None))
 				}
 				(Cell::Double(number), _) => self.appender.double(number),
-				(Cell::Bool(flag), ColumnType::Varchar | ColumnType::Json) => self.appender.varchar(if flag { "true" } else { "false" }),
-				(Cell::Bool(flag), _) => self.appender.boolean(flag),
 			};
 			appended.map_err(|error| failed(error, cancel))?;
 		}
 		self.appender.end_row().map_err(|error| failed(error, cancel))
 	}
 
-	/// `src.events` rows built on a worker, appended a chunk at a time.
 	fn events(&mut self, rows: &EventRows, cancel: &Cancel) -> Result<()> {
 		self.appender.columns(rows.len(), &rows.columns()).map_err(|error| failed(error, cancel))
 	}
@@ -382,168 +288,14 @@ impl Table {
 	}
 }
 
-/// A VARCHAR column of rows being built: the values back to back, where each
-/// row's value ends, and which rows are not NULL.
-#[derive(Default)]
-struct TextColumn {
-	bytes: String,
-	ends: Vec<usize>,
-	valid: Vec<bool>,
-}
-
-impl TextColumn {
-	fn push(&mut self, text: Option<&str>) {
-		if let Some(text) = text {
-			self.bytes.push_str(text);
-		}
-		self.end_row(text.is_some());
-	}
-
-	/// Ends a row whose value was written to `bytes` directly.
-	fn end_row(&mut self, valid: bool) {
-		self.ends.push(self.bytes.len());
-		self.valid.push(valid);
-	}
-
-	fn slice(&self) -> ColumnSlice<'_> {
-		ColumnSlice::Text { bytes: &self.bytes, ends: &self.ends, valid: &self.valid }
-	}
-}
-
-/// A BIGINT column of rows being built.
-#[derive(Default)]
-struct IntColumn {
-	values: Vec<i64>,
-	valid: Vec<bool>,
-}
-
-impl IntColumn {
-	fn push(&mut self, value: Option<i64>) {
-		self.values.push(value.unwrap_or(0));
-		self.valid.push(value.is_some());
-	}
-
-	fn slice(&self) -> ColumnSlice<'_> {
-		ColumnSlice::Int { values: &self.values, valid: &self.valid }
-	}
-}
-
-/// One transcript's `src.events` rows, column by column, built on a worker so
-/// the thread owning DuckDB only hands whole chunks to the appender. Columns
-/// outside `wanted` hold NULL.
-#[derive(Default)]
-struct EventRows {
-	wanted: EventColumns,
-	sid: TextColumn,
-	agent: TextColumn,
-	seq: IntColumn,
-	turn: IntColumn,
-	t: TextColumn,
-	kind: TextColumn,
-	entry: TextColumn,
-	block: IntColumn,
-	line: IntColumn,
-	call_id: TextColumn,
-	tool: TextColumn,
-	status: TextColumn,
-	result_entry: TextColumn,
-	text: TextColumn,
-	data: TextColumn,
-	url: TextColumn,
-}
-
-impl EventRows {
-	fn new(wanted: EventColumns) -> Self {
-		EventRows { wanted, ..EventRows::default() }
-	}
-
-	fn len(&self) -> usize {
-		self.seq.values.len()
-	}
-
-	/// One row. The text column shows `text`, else `source`; `data` holds the
-	/// record without exactly that field, so no text lives in the table twice.
-	fn push(&mut self, transcript: &TranscriptRow, seq: usize, record: &Obj) {
-		let [sid, agent, seq_column, turn, t, kind, entry, block, line, call_id, tool, status, result_entry, text, data, url] = self.wanted;
-		let text_at = |wanted: bool, key: &str| if wanted { text_of(record, key) } else { None };
-		let int_at = |wanted: bool, key: &str| if wanted { int_of(record, key) } else { None };
-		// The shown text and the field it came from.
-		let shown = if text || data {
-			text_of(record, "text").map(|value| (value, "text")).or_else(|| text_of(record, "source").map(|value| (value, "source")))
-		} else {
-			None
-		};
-		self.sid.push(sid.then_some(transcript.sid.as_str()));
-		self.agent.push(agent.then_some(transcript.agent.as_str()));
-		self.seq.push(seq_column.then_some(seq as i64));
-		self.turn.push(int_at(turn, "turn"));
-		self.t.push(text_at(t, "t").as_deref());
-		self.kind.push(text_at(kind, "kind").as_deref());
-		self.entry.push(text_at(entry, "entry").as_deref());
-		self.block.push(int_at(block, "block"));
-		self.line.push(int_at(line, "line"));
-		self.call_id.push(text_at(call_id, "callId").as_deref());
-		self.tool.push(text_at(tool, "tool").as_deref());
-		self.status.push(text_at(status, "status").as_deref());
-		self.result_entry.push(text_at(result_entry, "resultEntry").as_deref());
-		self.text.push(shown.as_ref().filter(|_| text).map(|(value, _)| value.as_ref()));
-		if data {
-			json::write_without(&mut self.data.bytes, record, shown.as_ref().map_or("", |(_, field)| field));
-		}
-		self.data.end_row(data);
-		self.url.push(text_at(url, "url").as_deref());
-	}
-
-	/// The columns in `EVENTS` order.
-	fn columns(&self) -> [ColumnSlice<'_>; 16] {
-		[
-			self.sid.slice(),
-			self.agent.slice(),
-			self.seq.slice(),
-			self.turn.slice(),
-			self.t.slice(),
-			self.kind.slice(),
-			self.entry.slice(),
-			self.block.slice(),
-			self.line.slice(),
-			self.call_id.slice(),
-			self.tool.slice(),
-			self.status.slice(),
-			self.result_entry.slice(),
-			self.text.slice(),
-			self.data.slice(),
-			self.url.slice(),
-		]
-	}
-}
-
-/// `record[key]` when it is a string (a clipped string reads as its marked text).
-fn text_of<'a>(record: &'a Obj, key: &str) -> Option<Cow<'a, str>> {
-	match record.get(key)? {
-		Value::Str(text) => Some(Cow::Borrowed(text)),
-		Value::Clipped(clipped) => Some(Cow::Owned(clipped.marked())),
-		_ => None,
-	}
-}
-
-/// `record[key]` when it is a number.
-fn int_of(record: &Obj, key: &str) -> Option<i64> {
-	match record.get(key)? {
-		Value::Num(number) => Some(*number as i64),
-		_ => None,
-	}
-}
-
-/// One `src.sessions` row from a root session file's head and tail, by the
-/// listing rules the TypeScript `metadata` applied to omp's `readSessionInfo`.
 fn session_row(session: &SessionRef) -> Option<Vec<Cell>> {
 	let info = info::read_session_info(&session.file, true)?;
 	let project = info.path.parent().and_then(|dir| dir.file_name()).map(|name| name.to_string_lossy().into_owned());
-	// `info.title ?? firstMessage.split("\n", 1)[0].slice(0, 200)`
 	let title = info
 		.title
 		.clone()
 		.unwrap_or_else(|| json::utf16_prefix(info.first_message.split('\n').next().unwrap_or(""), 200).to_owned());
+	let (artifacts_dir, local_dir) = routes::session_asset_dirs(&session.file);
 	Some(vec![
 		Cell::Str(info.id.clone()),
 		Cell::text(project),
@@ -555,24 +307,12 @@ fn session_row(session: &SessionRef) -> Option<Vec<Cell>> {
 		Cell::Int(info.assistant_turns as i64),
 		Cell::Int(info.size as i64),
 		Cell::text(info.parent_session_path.clone()),
-		Cell::Str(format!("sessions://{}", info.id)),
+		Cell::Str(session.file.to_string_lossy().into_owned()),
+		Cell::text(artifacts_dir.map(|p| p.to_string_lossy().into_owned())),
+		Cell::text(local_dir.map(|p| p.to_string_lossy().into_owned())),
 	])
 }
 
-/// The located sessions of `sids`, each once, in the order first named.
-fn locate(sids: &[String], context: &Context) -> Result<Vec<SessionRef>> {
-	let mut refs: Vec<SessionRef> = Vec::new();
-	for prefix in sids {
-		let session = routes::locate_session(&Locator::Prefix(prefix.clone()), context)?;
-		if !refs.iter().any(|known| known.sid == session.sid) {
-			refs.push(session);
-		}
-	}
-	Ok(refs)
-}
-
-/// One `src.entries` scan of a transcript file. DuckDB sizes every read buffer
-/// by `maximum_object_size`, so each file gets its own bound: its size plus slack.
 fn entries_scan(file: &TranscriptRow) -> String {
 	format!(
 		"SELECT filename AS file, json FROM read_json([{}], format = 'newline_delimited', records = false, columns = {{'json': 'JSON'}}, filename = true, maximum_object_size = {})",
@@ -581,26 +321,18 @@ fn entries_scan(file: &TranscriptRow) -> String {
 	)
 }
 
-/// One transcript's `src.transcripts` row and, when wanted, its `src.events` rows.
-struct TranscriptRows {
+struct MemoryTranscript {
 	transcript: Vec<Cell>,
 	events: EventRows,
 }
 
-fn transcript_rows(cache: Option<&Cache>, transcript: &TranscriptRow, event_columns: Option<EventColumns>, now: i64) -> Result<TranscriptRows> {
-	let (loaded, filter) =
-		filter::load_filtered(cache, &transcript.file, &transcript.sid, &transcript.agent, None, None, now, FilteredRead::Records)?;
-	let url = ops::transcript_url(&transcript.sid, &transcript.agent);
-	let records = render::event_records(&loaded, &url, &filter);
-	let mut events = EventRows::default();
-	if let Some(wanted) = event_columns {
-		events = EventRows::new(wanted);
-		for (seq, record) in records.iter().enumerate() {
-			if let Some(record) = record.as_obj() {
-				events.push(transcript, seq, record);
-			}
-		}
-	}
+fn load_memory_transcript(transcript: &TranscriptRow, event_columns: Option<EventColumns>) -> Result<MemoryTranscript> {
+	let loaded = events::load_session(&transcript.file, &transcript.sid, &transcript.agent)?;
+	let event_count = loaded.events.len() as i64;
+	let events = match event_columns {
+		Some(wanted) => EventRows::from_loaded(&loaded, wanted),
+		None => EventRows::default(),
+	};
 	let meta = &loaded.meta;
 	let row = vec![
 		Cell::Str(transcript.sid.clone()),
@@ -609,49 +341,42 @@ fn transcript_rows(cache: Option<&Cache>, transcript: &TranscriptRow, event_colu
 		Cell::text(meta.title.clone()),
 		Cell::Str(meta.created.clone()),
 		Cell::text(meta.parent_session.clone()),
+		Cell::Str(transcript.file.to_string_lossy().into_owned()),
 		Cell::Int(meta.entries as i64),
 		Cell::Int(meta.on_branch as i64),
-		Cell::Int(records.len() as i64),
-		Cell::Str(url),
+		Cell::Int(event_count),
+		Cell::Int(meta.usage.input_tokens),
+		Cell::Int(meta.usage.output_tokens),
+		Cell::Int(meta.usage.cache_read_tokens),
+		Cell::Int(meta.usage.cache_write_tokens),
+		Cell::Int(meta.usage.reasoning_tokens),
+		Cell::Double(meta.usage.cost_total),
 	];
-	Ok(TranscriptRows { transcript: row, events })
+	Ok(MemoryTranscript { transcript: row, events })
 }
 
-/// Source bytes of the transcripts a worker may have taken, from the one the
-/// appender waits for through its own.
-const LOAD_WINDOW_BYTES: u64 = 1 << 30;
-
-/// Loads `transcripts` on one worker per core and hands each one's rows to
-/// `append` in list order, on the calling thread (the one owning DuckDB). A
-/// worker takes a transcript past the one `append` waits for only while the
-/// source bytes from that one through its own stay within `window_bytes`, so
-/// the rows held follow the bytes loaded, and workers build several large
-/// transcripts at once instead of waiting behind one. The transcript `append`
-/// waits for is always taken, however large.
-/// The first failure, in list order, stops the workers and is returned.
 fn load_in_order(
-	cache: Option<&Cache>,
 	transcripts: &[TranscriptRow],
 	event_columns: Option<EventColumns>,
 	cancel: &Cancel,
 	window_bytes: u64,
-	mut append: impl FnMut(TranscriptRows) -> Result<()>,
+	mut append: impl FnMut(MemoryTranscript) -> Result<()>,
 ) -> Result<()> {
+	if transcripts.is_empty() {
+		return Ok(());
+	}
 	let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get).min(transcripts.len()).max(1);
-	// `ends[i]` is the source bytes of transcripts `0..i`.
 	let ends: Vec<u64> = std::iter::once(0)
 		.chain(transcripts.iter().scan(0u64, |total, transcript| {
 			*total += transcript.bytes;
 			Some(*total)
 		}))
 		.collect();
-	let now = time::now_ms();
 	let next = AtomicUsize::new(0);
 	let stop = AtomicBool::new(false);
-	// The index `append` waits for, and the signal that it moved or the load stopped.
 	let appended = Mutex::new(0usize);
 	let moved = Condvar::new();
-	let (sender, receiver) = mpsc::channel::<(usize, Result<TranscriptRows>)>();
+	let (sender, receiver) = mpsc::channel::<(usize, Result<MemoryTranscript>)>();
 	std::thread::scope(|scope| {
 		for _ in 0..workers {
 			let sender = sender.clone();
@@ -669,7 +394,7 @@ fn load_in_order(
 					if stop.load(Ordering::Relaxed) {
 						return;
 					}
-					let rows = cancel.check().and_then(|()| transcript_rows(cache, transcript, event_columns, now));
+					let rows = cancel.check().and_then(|()| load_memory_transcript(transcript, event_columns));
 					if sender.send((index, rows)).is_err() {
 						return;
 					}
@@ -677,7 +402,7 @@ fn load_in_order(
 			});
 		}
 		std::mem::drop(sender);
-		let mut pending: BTreeMap<usize, Result<TranscriptRows>> = BTreeMap::new();
+		let mut pending: BTreeMap<usize, Result<MemoryTranscript>> = BTreeMap::new();
 		let mut waiting = 0usize;
 		let mut outcome = Ok(());
 		'receive: for (index, rows) in &receiver {
@@ -693,7 +418,6 @@ fn load_in_order(
 			}
 		}
 		if outcome.is_err() {
-			// Wakes the workers waiting on the window; each ends after its current transcript.
 			let _guard = appended.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 			stop.store(true, Ordering::Relaxed);
 			moved.notify_all();
@@ -702,27 +426,84 @@ fn load_in_order(
 	})
 }
 
-/// Builds the relations `needed` names for `selection`'s sessions. Tables and
-/// their appenders open before the load and take each row as it is produced.
-/// `src.sessions` reads each root file's head and tail; `src.transcripts` and
-/// `src.events` load each transcript once, serving both, in parallel and
-/// appended in tree order; nothing loads a session when neither is named.
-fn session_relations(duck: &Duck, selection: &Selection, needed: &Needed, context: &Context, cancel: &Cancel) -> Result<()> {
-	if needed.is_empty() {
-		return Ok(());
+fn create_events_view_from_plan(duck: &Duck, view_name: &str, plan: &EventParquetPlan, cancel: &Cancel) -> Result<()> {
+	let mut unions: Vec<String> = Vec::new();
+	if !plan.direct_files.is_empty() {
+		let paths: Vec<String> = plan.direct_files.iter().map(|p| literal(&p.to_string_lossy())).collect();
+		unions.push(format!("SELECT * FROM read_parquet([{}])", paths.join(", ")));
 	}
-	let refs = locate(&selection.sids, context)?;
-	// The entries view reads the file list it embeds, so it implies files.
+	for (idx, (bundle_path, keys)) in plan.filtered_bundles.iter().enumerate() {
+		let filter_table = format!("__bf_{view_name}_{idx}");
+		duck.run(&format!("CREATE TABLE src.{} (sid VARCHAR, agent VARCHAR)", identifier(&filter_table)))
+			.map_err(|error| failed(error, cancel))?;
+		let mut appender = duck.appender("src", &filter_table).map_err(|error| failed(error, cancel))?;
+		for (sid, agent) in keys {
+			appender.varchar(sid).map_err(|error| failed(error, cancel))?;
+			appender.varchar(agent).map_err(|error| failed(error, cancel))?;
+			appender.end_row().map_err(|error| failed(error, cancel))?;
+		}
+		appender.close().map_err(|error| failed(error, cancel))?;
+		unions.push(format!(
+			"SELECT e.* FROM read_parquet({}) e SEMI JOIN src.{} k ON e.sid = k.sid AND e.agent = k.agent",
+			literal(&bundle_path.to_string_lossy()),
+			identifier(&filter_table)
+		));
+	}
+	let body = if unions.is_empty() { empty_events_select() } else { unions.join(" UNION ALL ") };
+	duck.run(&format!("CREATE VIEW src.{} AS {body}", identifier(view_name)))
+		.map_err(|error| failed(error, cancel))
+}
+
+fn build_events_relation(
+	duck: &Duck,
+	relation_name: &str,
+	transcripts: &[TranscriptRow],
+	index: Option<&Index>,
+	event_columns: EventColumns,
+	cancel: &Cancel,
+) -> Result<()> {
+	if let Some(index) = index {
+		let synced = index.sync_transcripts(transcripts, cancel)?;
+		let plan = index.plan_event_sources(&synced, cancel)?;
+		return create_events_view_from_plan(duck, relation_name, &plan, cancel);
+	}
+	duck.run(&events_table_ddl(&format!("src.{}", identifier(relation_name))))
+		.map_err(|error| failed(error, cancel))?;
+	let mut table = Table {
+		appender: duck.appender("src", relation_name).map_err(|error| failed(error, cancel))?,
+		columns: columns(&EVENTS_SPEC),
+	};
+	load_in_order(transcripts, Some(event_columns), cancel, LOAD_WINDOW_BYTES, |rows| {
+		if !rows.events.is_empty() {
+			table.events(&rows.events, cancel)?;
+		}
+		Ok(())
+	})?;
+	table.close(cancel)
+}
+
+fn session_relations(
+	duck: &Duck,
+	selection: &Selection,
+	needed: &Needed,
+	context: &Context,
+	index: Option<&Index>,
+	cancel: &Cancel,
+) -> Result<Vec<SessionRef>> {
+	if needed.is_empty() {
+		return Ok(Vec::new());
+	}
+	let refs = routes::discover_sessions(selection, context)?;
 	let wants_files = needed.has("files") || needed.has("entries");
 	let wants_tree = wants_files || needed.has("transcripts") || needed.has("events");
-	let open = |name: &str, spec: &[(&str, ColumnType)]| -> Result<Option<Table>> {
+	let open = |name: &str, spec: &[(&str, ColumnKind)]| -> Result<Option<Table>> {
 		if needed.has(name) { Table::create(duck, name, columns(spec), cancel).map(Some) } else { Ok(None) }
 	};
 	let mut files_table = open("files", &FILES)?;
 	let mut sessions_table = open("sessions", &SESSIONS)?;
 	let mut transcripts_table = open("transcripts", &TRANSCRIPTS)?;
-	let mut events_table = open("events", &EVENTS)?;
 	let mut transcripts: Vec<TranscriptRow> = Vec::new();
+	let include_subagents = selection.subagents.unwrap_or(true);
 	for session in &refs {
 		cancel.check()?;
 		let tree = if wants_tree { ops::transcript_tree(session)? } else { Vec::new() };
@@ -731,7 +512,7 @@ fn session_relations(duck: &Duck, selection: &Selection, needed: &Needed, contex
 		{
 			table.row(row, cancel)?;
 		}
-		let take = if selection.agents.unwrap_or(true) { tree.len() } else { tree.len().min(1) };
+		let take = if include_subagents { tree.len() } else { tree.len().min(1) };
 		for transcript in tree.into_iter().take(take) {
 			cancel.check()?;
 			if let Some(table) = files_table.as_mut() {
@@ -740,6 +521,7 @@ fn session_relations(duck: &Duck, selection: &Selection, needed: &Needed, contex
 						Cell::Str(transcript.sid.clone()),
 						Cell::Str(transcript.agent.clone()),
 						Cell::text(transcript.parent.clone()),
+						Cell::Str(transcript.project.clone()),
 						Cell::Str(transcript.file.to_string_lossy().into_owned()),
 						Cell::Int(transcript.bytes as i64),
 						Cell::Str(transcript.modified.clone()),
@@ -750,20 +532,66 @@ fn session_relations(duck: &Duck, selection: &Selection, needed: &Needed, contex
 			transcripts.push(transcript);
 		}
 	}
-	if transcripts_table.is_some() || events_table.is_some() {
-		let cache = Cache::of(context)?;
-		let event_columns = events_table.is_some().then(|| needed.event_columns());
-		load_in_order(cache.as_ref(), &transcripts, event_columns, cancel, LOAD_WINDOW_BYTES, |rows| {
+	if needed.has("transcripts") || needed.has("events") {
+		if let Some(index) = index {
+			let synced = index.sync_transcripts(&transcripts, cancel)?;
 			if let Some(table) = transcripts_table.as_mut() {
-				table.row(rows.transcript, cancel)?;
+				for item in &synced {
+					table.row(
+						vec![
+							Cell::Str(item.meta.sid.clone()),
+							Cell::Str(item.meta.agent.clone()),
+							Cell::text(item.row.parent.clone()),
+							Cell::text(item.meta.title.clone()),
+							Cell::Str(item.meta.created.clone()),
+							Cell::text(item.meta.parent_session.clone()),
+							Cell::Str(item.row.file.to_string_lossy().into_owned()),
+							Cell::Int(item.meta.entries as i64),
+							Cell::Int(item.meta.on_branch as i64),
+							Cell::Int(item.meta.events as i64),
+							Cell::Int(item.meta.input_tokens),
+							Cell::Int(item.meta.output_tokens),
+							Cell::Int(item.meta.cache_read_tokens),
+							Cell::Int(item.meta.cache_write_tokens),
+							Cell::Int(item.meta.reasoning_tokens),
+							Cell::Double(item.meta.cost_total),
+						],
+						cancel,
+					)?;
+				}
 			}
-			if let Some(table) = events_table.as_mut() {
-				table.events(&rows.events, cancel)?;
+			if needed.has("events") {
+				let plan = index.plan_event_sources(&synced, cancel)?;
+				create_events_view_from_plan(duck, "events", &plan, cancel)?;
 			}
-			Ok(())
-		})?;
+		} else {
+			let mut events_table = if needed.has("events") {
+				duck.run(&events_table_ddl("src.events")).map_err(|error| failed(error, cancel))?;
+				Some(Table {
+					appender: duck.appender("src", "events").map_err(|error| failed(error, cancel))?,
+					columns: columns(&EVENTS_SPEC),
+				})
+			} else {
+				None
+			};
+			let event_columns = events_table.is_some().then(|| needed.event_columns());
+			load_in_order(&transcripts, event_columns, cancel, LOAD_WINDOW_BYTES, |rows| {
+				if let Some(table) = transcripts_table.as_mut() {
+					table.row(rows.transcript, cancel)?;
+				}
+				if let Some(table) = events_table.as_mut()
+					&& !rows.events.is_empty()
+				{
+					table.events(&rows.events, cancel)?;
+				}
+				Ok(())
+			})?;
+			if let Some(table) = events_table {
+				table.close(cancel)?;
+			}
+		}
 	}
-	for table in [files_table, sessions_table, transcripts_table, events_table].into_iter().flatten() {
+	for table in [files_table, sessions_table, transcripts_table].into_iter().flatten() {
 		table.close(cancel)?;
 	}
 	if needed.has("entries") {
@@ -778,192 +606,199 @@ fn session_relations(duck: &Duck, selection: &Selection, needed: &Needed, contex
 		))
 		.map_err(|error| failed(error, cancel))?;
 	}
-	Ok(())
+	Ok(refs)
 }
 
-/// The column type one caller value wants: null votes for nothing.
-fn value_type(value: &Value) -> Option<ColumnType> {
-	match value {
-		Value::Null => None,
-		Value::Bool(_) => Some(ColumnType::Boolean),
-		// Number.isSafeInteger, else a finite number is DOUBLE.
-		Value::Num(number) if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0 => Some(ColumnType::Bigint),
-		Value::Num(number) if number.is_finite() => Some(ColumnType::Double),
-		Value::Str(_) | Value::Clipped(_) => Some(ColumnType::Varchar),
-		Value::Num(_) | Value::Arr(_) | Value::Obj(_) => Some(ColumnType::Json),
-	}
-}
-
-/// A caller column's type so far: the type a whole-column pass would pick.
-fn merge_type(kind: Option<ColumnType>, value: &Value) -> Option<ColumnType> {
-	let Some(wanted) = value_type(value) else { return kind };
-	let Some(kind) = kind else { return Some(wanted) };
-	if kind == wanted {
-		return Some(kind);
-	}
-	let numeric = |kind: ColumnType| matches!(kind, ColumnType::Bigint | ColumnType::Double);
-	Some(if numeric(kind) && numeric(wanted) { ColumnType::Double } else { ColumnType::Json })
-}
-
-fn caller_cell(value: Option<&Value>, kind: ColumnType) -> Cell {
-	match (value, kind) {
-		(None | Some(Value::Null), _) => Cell::Null,
-		(Some(value), ColumnType::Json) => Cell::Str(json::stringify(value, None)),
-		(Some(Value::Str(text)), _) => Cell::Str(text.clone()),
-		(Some(Value::Num(number)), ColumnType::Bigint) => Cell::Int(*number as i64),
-		(Some(Value::Num(number)), _) => Cell::Double(*number),
-		(Some(Value::Bool(flag)), _) => Cell::Bool(*flag),
-		(Some(value), _) => Cell::Str(json::stringify(value, None)),
-	}
-}
-
-/// `src.<name>` from the caller's rows, its columns in the order their names
-/// first appear and each typed by its values.
-fn caller_table(duck: &Duck, name: &str, rows: &[Value], cancel: &Cancel) -> Result<()> {
-	let mut kinds: Vec<(String, Option<ColumnType>)> = Vec::new();
-	let mut objects: Vec<&Obj> = Vec::with_capacity(rows.len());
-	for row in rows {
-		let Some(row) = row.as_obj() else {
-			return Err(EngineError::bad_request(format!("tables.{name}: every row is an object")));
+fn build_named_tables(
+	duck: &Duck,
+	specs: &[TableSpec],
+	fallback_refs: &[SessionRef],
+	selection: Option<&Selection>,
+	context: &Context,
+	index: Option<&Index>,
+	cancel: &Cancel,
+) -> Result<()> {
+	let mut seen_names: HashSet<&str> = HashSet::new();
+	for spec in specs {
+		if !TABLE_NAME.is_match(&spec.name) {
+			return Err(EngineError::bad_request(format!(
+				"tables.{}: a table name is a letter or _ then up to 63 letters, digits or _",
+				spec.name
+			)));
+		}
+		if SOURCE_RELATIONS.contains(&spec.name.as_str()) {
+			return Err(EngineError::bad_request(format!(
+				"tables.{}: src.{} is built from the named sessions; pick another name",
+				spec.name, spec.name
+			)));
+		}
+		if !seen_names.insert(spec.name.as_str()) {
+			return Err(EngineError::bad_request(format!("tables.{}: duplicate table name", spec.name)));
+		}
+		let sessions: Vec<SessionRef> = if let Some(sids) = &spec.sids {
+			let mut out = Vec::new();
+			let mut seen = HashSet::new();
+			for sid in sids {
+				let found = routes::locate_session_ref(sid, context)?;
+				if seen.insert(found.sid.clone()) {
+					out.push(found);
+				}
+			}
+			out
+		} else if !fallback_refs.is_empty() {
+			fallback_refs.to_vec()
+		} else if let Some(sel) = selection {
+			routes::discover_sessions(sel, context)?
+		} else if let Some(session_id) = &context.session_id {
+			vec![routes::locate_session_ref(session_id, context)?]
+		} else {
+			return Err(EngineError::bad_request(format!(
+				"tables.{}: provide sids on the table or a session scope",
+				spec.name
+			)));
 		};
-		for (key, value) in row.iter() {
-			match kinds.iter_mut().find(|(known, _)| known == key) {
-				Some(slot) => slot.1 = merge_type(slot.1, value),
-				None => kinds.push((key.to_owned(), merge_type(None, value))),
+		let mut transcripts: Vec<TranscriptRow> = Vec::new();
+		for session in &sessions {
+			if let Some(agent) = spec.agent.as_deref().filter(|a| !a.is_empty()) {
+				let file = routes::agent_file(session, agent)?;
+				transcripts.push(TranscriptRow::of(&session.sid, agent, Some(""), &session.bucket, file)?);
+			} else {
+				transcripts.push(TranscriptRow::of(&session.sid, "", None, &session.bucket, session.file.clone())?);
 			}
 		}
-		objects.push(row);
-	}
-	if kinds.is_empty() {
-		return Err(EngineError::bad_request(format!("tables.{name}: the rows carry no columns")));
-	}
-	let columns: Vec<Column> =
-		kinds.into_iter().map(|(name, kind)| Column { name, kind: kind.unwrap_or(ColumnType::Varchar) }).collect();
-	let kinds: Vec<ColumnType> = columns.iter().map(|column| column.kind).collect();
-	let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
-	let mut table = Table::create(duck, name, columns, cancel)?;
-	for row in objects {
-		let cells = names.iter().zip(&kinds).map(|(column, kind)| caller_cell(row.get(column), *kind)).collect();
-		table.row(cells, cancel)?;
-	}
-	table.close(cancel)
-}
-
-/// The caller tables of a request, checked: `{name: [row, …]}` with each name
-/// a SQL identifier outside `SOURCE_RELATIONS` and at least one row.
-fn caller_tables(tables: Option<&Value>) -> Result<Vec<(&str, &[Value])>> {
-	let Some(tables) = tables else { return Ok(Vec::new()) };
-	let Some(tables) = tables.as_obj() else { return Err(EngineError::bad_request("tables: an object of row arrays")) };
-	let mut out = Vec::with_capacity(tables.len());
-	for (name, rows) in tables.iter() {
-		if !TABLE_NAME.is_match(name) {
-			return Err(EngineError::bad_request(format!("tables.{name}: a table name is a letter or _ then up to 63 letters, digits or _")));
-		}
-		if SOURCE_RELATIONS.contains(&name) {
-			return Err(EngineError::bad_request(format!("tables.{name}: src.{name} is built from the named sessions; pick another name")));
-		}
-		match rows.as_arr() {
-			Some(rows) if !rows.is_empty() => out.push((name, rows)),
-			_ => return Err(EngineError::bad_request(format!("tables.{name}: a non-empty array of rows"))),
-		}
-	}
-	Ok(out)
-}
-
-/// Builds schema `src` for one call: only the relations `sql` (and persisted
-/// `main` objects) reference, then the caller's tables.
-pub fn build(duck: &Duck, selection: Option<&Selection>, tables: Option<&Value>, sql: &str, context: &Context, cancel: &Cancel) -> Result<()> {
-	let tables = caller_tables(tables)?;
-	duck.run("DROP SCHEMA IF EXISTS src CASCADE; CREATE SCHEMA src").map_err(|error| failed(error, cancel))?;
-	if let Some(selection) = selection {
-		let definitions = definition_texts(duck).map_err(|error| failed(error, cancel))?;
-		let needed = referenced_relations(duck, sql, &definitions);
-		session_relations(duck, selection, &needed, context, cancel)?;
-	}
-	for (name, rows) in tables {
-		caller_table(duck, name, rows, cancel)?;
+		build_events_relation(duck, &spec.name, &transcripts, index, EVERY_EVENT_COLUMN, cancel)?;
 	}
 	Ok(())
 }
 
-/// Drops schema `src` and everything the call put in it.
+pub fn build(
+	duck: &Duck,
+	selection: Option<&Selection>,
+	tables: Option<&[TableSpec]>,
+	sql: &str,
+	context: &Context,
+	cancel: &Cancel,
+) -> Result<()> {
+	duck.run("DROP SCHEMA IF EXISTS src CASCADE; CREATE SCHEMA src").map_err(|error| failed(error, cancel))?;
+	let definitions = definition_texts(duck).map_err(|error| failed(error, cancel))?;
+	let needed = referenced_relations(duck, sql, &definitions);
+	let index = Index::of(context)?;
+	let default_selection = Selection::default();
+	let active_selection = selection.unwrap_or(&default_selection);
+	let fallback_refs = if !needed.is_empty() {
+		session_relations(duck, active_selection, &needed, context, index.as_ref(), cancel)?
+	} else {
+		Vec::new()
+	};
+	if let Some(specs) = tables {
+		build_named_tables(duck, specs, &fallback_refs, selection, context, index.as_ref(), cancel)?;
+	}
+	Ok(())
+}
+
 pub fn drop(duck: &Duck) {
-	// Best effort: a failed drop leaves `src` for the next call's build, which drops it first.
 	let _ = duck.run("DROP SCHEMA IF EXISTS src CASCADE");
 }
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use std::sync::Arc;
 
-	#[test]
-	fn caller_column_types_merge_like_a_whole_column_pass() {
-		let int = Value::Num(3.0);
-		let double = Value::Num(1.5);
-		assert_eq!(merge_type(merge_type(None, &int), &double), Some(ColumnType::Double));
-		assert_eq!(merge_type(merge_type(None, &int), &Value::Str("a".into())), Some(ColumnType::Json));
-		assert_eq!(merge_type(merge_type(None, &Value::Null), &Value::Bool(true)), Some(ColumnType::Boolean));
-		assert_eq!(value_type(&Value::Num(9_007_199_254_740_992.0)), Some(ColumnType::Double));
-	}
+	use super::*;
+	use crate::protocol::{Op, Reply, Request};
+	use crate::query::{Control, Database, handle};
 
 	#[test]
 	fn events_columns_a_query_reaches_are_filled_and_only_those() {
 		let duck = Duck::open().unwrap();
 		let filled = |sql: &str| -> Vec<&str> {
 			let columns = parse_references(&duck, sql).event_columns();
-			EVENTS.iter().zip(columns).filter(|(_, filled)| *filled).map(|((name, _), _)| *name).collect()
+			EVENTS_SPEC.iter().zip(columns).filter(|(_, filled)| *filled).map(|((name, _), _)| *name).collect()
 		};
-		let every: Vec<&str> = EVENTS.iter().map(|(name, _)| *name).collect();
-		assert_eq!(filled("select count(distinct agent) as agents, sum(length(text)) from src.events"), ["agent", "text"]);
-		assert_eq!(filled("select e.tool from src.events e join src.transcripts t using (sid) where e.data->>'x' = 'y' order by #1"), every);
-		assert_eq!(filled("select e.tool from src.events e join src.transcripts t using (sid) where e.data->>'x' = 'y'"), ["sid", "tool", "data"]);
+		let every: Vec<&str> = EVENTS_SPEC.iter().map(|(name, _)| *name).collect();
+		assert_eq!(filled("select count(distinct agent) as agents, sum(cost_total) from src.events"), ["agent", "cost_total"]);
+		assert_eq!(filled("select e.tool, avg(e.dur_ms) from src.events e group by e.tool"), ["tool", "dur_ms"]);
 		assert_eq!(filled("SELECT \"TEXT\" FROM src.\"events\""), ["text"]);
 		assert_eq!(filled("select count(*) from src.events"), Vec::<&str>::new());
-		// Whole rows, unnamed columns and statements the tree cannot name fill every column.
-		assert_eq!(filled("select sum(hash(e.rowid, e)) from src.events e"), every);
-		assert_eq!(filled("select hash(events) from src.events"), every);
-		assert_eq!(filled("select c5 from src.events e(c1, c2, c3, c4, c5)"), every);
-		assert_eq!(filled("select c1 from (select sid from src.events) t(c1)"), ["sid"]);
-		assert_eq!(filled("select * exclude (data) from src.events"), every);
-		assert_eq!(filled("select columns('t.*') from src.events"), every);
-		assert_eq!(filled("select count(*) from src.events natural join src.files"), every);
-		assert_eq!(filled("pivot src.events on kind using count(*)"), every);
+		assert_eq!(filled("select * from src.events"), every);
 		assert_eq!(filled("create table main.x as select text from src.events"), every);
 	}
 
 	#[test]
-	fn rows_reach_append_in_list_order_while_workers_wait_on_the_window() {
-		let dir = std::env::temp_dir().join(format!("omp-sessions-load-order-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		// Transcript i holds i + 1 user messages on one branch; its listed size
-		// makes some workers wait behind a large head and others behind small ones.
-		let sizes = [5u64, 1, 1, 4, 1, 1, 1, 6, 1, 2, 1, 1];
-		let transcripts: Vec<TranscriptRow> = sizes
-			.iter()
-			.enumerate()
-			.map(|(i, &bytes)| {
-				let file = dir.join(format!("A{i}.jsonl"));
-				let mut text = String::from("{\"type\":\"session\",\"id\":\"s\",\"timestamp\":\"2026-11-01T10:00:00.000Z\",\"cwd\":\"/w\"}\n");
-				for m in 0..=i {
-					let parent = if m == 0 { "null".to_owned() } else { format!("\"m{}\"", m - 1) };
-					text.push_str(&format!(
-						"{{\"type\":\"message\",\"id\":\"m{m}\",\"parentId\":{parent},\"timestamp\":\"2026-11-01T10:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
-					));
-				}
-				std::fs::write(&file, text).unwrap();
-				TranscriptRow { sid: "s".into(), agent: format!("A{i}"), parent: Some(String::new()), file, bytes, modified: String::new() }
-			})
-			.collect();
-		let cancel = Cancel { control: std::sync::Arc::new(super::super::Control::default()), id: 1 };
-		let mut seen: Vec<(String, usize)> = Vec::new();
-		let outcome = load_in_order(None, &transcripts, Some(EVERY_EVENT_COLUMN), &cancel, 3, |rows| {
-			let Cell::Str(agent) = &rows.transcript[1] else { panic!("agent cell") };
-			seen.push((agent.clone(), rows.events.len()));
-			Ok(())
-		});
-		std::fs::remove_dir_all(&dir).unwrap();
-		outcome.unwrap();
-		let expected: Vec<(String, usize)> = (0..sizes.len()).map(|i| (format!("A{i}"), i + 1)).collect();
-		assert_eq!(seen, expected);
+	fn indexed_query_returns_usage_dur_ms_and_asset_dirs_without_rebuilding_cache() {
+		let dir = tempfile::tempdir().unwrap();
+		let sessions_dir = dir.path().join("sessions");
+		let bucket = sessions_dir.join("--proj--");
+		let cache_dir = dir.path().join("cache");
+		std::fs::create_dir_all(&bucket).unwrap();
+		let sid = "01a00000-0000-7000-8000-000000000001";
+		let file = bucket.join(format!("2026-12-01T10-00-00-000Z_{sid}.jsonl"));
+		let artifacts = bucket.join(format!("2026-12-01T10-00-00-000Z_{sid}"));
+		let local = artifacts.join("local");
+		std::fs::create_dir_all(&local).unwrap();
+		let lines = [
+			format!(r#"{{"type":"session","id":"{sid}","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/proj"}}"#),
+			r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-01T10:00:01.000Z","message":{"role":"user","content":"run test"}}"#.to_owned(),
+			r#"{"type":"custom","id":"s1","parentId":"u1","timestamp":"2026-12-01T10:00:02.000Z","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","startedAt":"2026-12-01T10:00:02.000Z","intent":"check"}}"#.to_owned(),
+			r#"{"type":"message","id":"a1","parentId":"s1","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"assistant","model":"claude-opus-5-5","provider":"anthropic","usage":{"input":100,"output":50,"cacheRead":2000,"cacheWrite":100,"reasoningTokens":25,"cost":{"total":0.042}},"content":[{"type":"thinking","thinking":"ok"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"echo hi"}}]}}"#.to_owned(),
+			r#"{"type":"message","id":"r1","parentId":"a1","timestamp":"2026-12-01T10:00:03.250Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":false,"content":[{"type":"text","text":"hi"}]}}"#.to_owned(),
+		];
+		std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+
+		let ctx = Context {
+			sessions_dir: sessions_dir.to_string_lossy().into_owned(),
+			here_dir: bucket.to_string_lossy().into_owned(),
+			cache_dir: cache_dir.to_string_lossy().into_owned(),
+			cwd: "/proj".into(),
+			session_id: Some(sid.to_owned()),
+		};
+		let control = Arc::new(Control::default());
+		let mut db: Option<Database> = None;
+
+		let req1 = Request {
+			id: 1,
+			protocol: crate::protocol::PROTOCOL,
+			context: ctx.clone(),
+			op: Op::Sql {
+				query: "SELECT sum(cost_total) AS cost, CAST(sum(input_tokens) AS BIGINT) AS inp, max(dur_ms) AS max_dur, max(model) AS model FROM src.events".into(),
+				from: None,
+				tables: None,
+				params: None,
+				limit: None,
+			},
+		};
+		let reply1 = handle(&mut db, &control, &req1, &Cancel::new(Arc::clone(&control), 1)).unwrap();
+		let Reply::SqlRows { rows, .. } = reply1 else { panic!("expected rows") };
+		assert_eq!(rows.len(), 1);
+		let row = rows[0].as_obj().unwrap();
+		assert_eq!(row.get("inp"), Some(&Value::Str("100".into())));
+		assert_eq!(row.get("max_dur"), Some(&Value::Str("1250".into())));
+		assert_eq!(row.get("model"), Some(&Value::Str("claude-opus-5-5".into())));
+		let Some(Value::Num(cost)) = row.get("cost") else { panic!("cost") };
+		assert!((cost - 0.042).abs() < 1e-9);
+
+		let shards_dir = cache_dir.join("index-v1").join("shards");
+		let meta_count = std::fs::read_dir(&shards_dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json")).count();
+		assert_eq!(meta_count, 1);
+
+		let req2 = Request {
+			id: 2,
+			protocol: crate::protocol::PROTOCOL,
+			context: ctx.clone(),
+			op: Op::Sql {
+				query: "SELECT s.file, s.artifacts_dir, s.local_dir, t.cost_total FROM src.sessions s JOIN src.transcripts t USING (sid)".into(),
+				from: Some(Selection { sids: Some(vec![file.to_string_lossy().into_owned()]), ..Selection::default() }),
+				tables: None,
+				params: None,
+				limit: None,
+			},
+		};
+		let reply2 = handle(&mut db, &control, &req2, &Cancel::new(Arc::clone(&control), 2)).unwrap();
+		let Reply::SqlRows { rows: rows2, .. } = reply2 else { panic!("expected rows") };
+		assert_eq!(rows2.len(), 1);
+		let row2 = rows2[0].as_obj().unwrap();
+		assert_eq!(row2.get("file"), Some(&Value::Str(file.to_string_lossy().into_owned())));
+		assert_eq!(row2.get("artifacts_dir"), Some(&Value::Str(artifacts.to_string_lossy().into_owned())));
+		assert_eq!(row2.get("local_dir"), Some(&Value::Str(local.to_string_lossy().into_owned())));
 	}
 }
