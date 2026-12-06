@@ -1,24 +1,18 @@
-//! Prints the TypeScript declarations of the wire protocol (src/protocol.rs
-//! and the error kinds). The package commits the output as
-//! `src/engine/protocol.ts`; `bun run check` fails when they differ.
-
 use engine::error::{EngineError, ErrorKind};
-use engine::protocol::{Cancel, CancelOp, Context, DirEntry, ExportFormat, Op, PROTOCOL, Reply, Request, Response, Selection, UrlParts};
+use engine::protocol::{Cancel, CancelOp, Context, ExportFormat, Op, PROTOCOL, Reply, Request, Response, Selection, TableSpec};
 use ts_rs::{Config, TS};
 
 fn main() {
-	// u64 fields are JSON numbers on the wire, never bigint.
 	let cfg = Config::new().with_large_int("number");
 	let decls = [
 		ErrorKind::decl(&cfg),
 		EngineError::decl(&cfg),
 		Context::decl(&cfg),
-		UrlParts::decl(&cfg),
 		Selection::decl(&cfg),
+		TableSpec::decl(&cfg),
 		ExportFormat::decl(&cfg),
 		Op::decl(&cfg),
 		Request::decl(&cfg),
-		DirEntry::decl(&cfg),
 		Reply::decl(&cfg),
 		Response::decl(&cfg),
 		CancelOp::decl(&cfg),

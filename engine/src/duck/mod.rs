@@ -498,9 +498,9 @@ impl Drop for Chunk {
 
 /// One column of rows handed to [`Appender::columns`]; `valid[i]` false makes row `i` NULL.
 pub enum ColumnSlice<'a> {
-	/// Row `i` is `bytes[ends[i - 1]..ends[i]]` (from 0 for the first row).
 	Text { bytes: &'a str, ends: &'a [usize], valid: &'a [bool] },
 	Int { values: &'a [i64], valid: &'a [bool] },
+	Double { values: &'a [f64], valid: &'a [bool] },
 }
 
 /// `text` as a DuckDB string that refers to `text` without copying it (inlined
@@ -606,6 +606,11 @@ impl Appender {
 					}
 					ColumnSlice::Int { values, valid } => {
 						let data = unsafe { ffi::duckdb_vector_get_data(vector) }.cast::<i64>();
+						unsafe { std::ptr::copy_nonoverlapping(values[start..start + count].as_ptr(), data, count) };
+						valid
+					}
+					ColumnSlice::Double { values, valid } => {
+						let data = unsafe { ffi::duckdb_vector_get_data(vector) }.cast::<f64>();
 						unsafe { std::ptr::copy_nonoverlapping(values[start..start + count].as_ptr(), data, count) };
 						valid
 					}

@@ -13,7 +13,7 @@ An omp plugin: the TypeScript shell in `index.ts` and `src/`, and the Rust engin
 | `bun scripts/engine.ts artifact <target> <dir>` | builds this machine's engine and writes it as `omp-sessions-engine-<target>` (`.exe` on Windows) into `<dir>`; `<target>` must be this machine's own platform |
 | `bun scripts/engine.ts plan` | prints `tag=v<version>` when the GitHub Release of `package.json`'s version exists without `digests.json`, and nothing otherwise |
 | `bun scripts/engine.ts publish <tag> <dir>` | uploads the six engine assets in `<dir>` to Release `<tag>`, then the `digests.json` listing their sha256; uploads nothing when one is missing |
-| `bun scripts/engine.ts smoke <binary>` | has an engine binary answer one `sessions://` timeline read over a one-session fixture; run it by hand on a machine of the binary's platform, for example on an asset downloaded from a Release |
+| `bun scripts/engine.ts smoke <binary>` | has an engine binary answer one indexed `session_query` SQL query over a one-session fixture; run it by hand on a machine of the binary's platform, for example on an asset downloaded from a Release |
 
 `.github/workflows/engine-assets.yml` runs `plan`, `artifact` and `publish` after each release (the `engine` job of `omomp-release.yml`). The shell downloads a missing engine binary from the Release of its own version and checks it against that Release's `digests.json`.
 

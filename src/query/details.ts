@@ -47,7 +47,7 @@ export function parseDetails(raw: unknown): QueryDetails | undefined {
 	return undefined;
 }
 
-export function queryDetails(opName: string, reply: Reply): Details {
+export function queryDetails(_opName: string, reply: Reply): Details {
 	switch (reply.kind) {
 		case "sqlRows":
 			return { kind: "rows", columns: reply.columns, rows: reply.rows, truncated: reply.truncated };
@@ -55,13 +55,6 @@ export function queryDetails(opName: string, reply: Reply): Details {
 			return { kind: "changes", changes: reply.changes };
 		case "exported":
 			return { path: reply.path, format: reply.format, rows: reply.rows, columns: reply.columns };
-		case "rows":
-		case "page":
-		case "resource":
-		case "directory":
-		case "entries":
-		case "located":
-			throw new Error(`the engine answered ${opName} with a ${reply.kind} reply`);
 		default: {
 			const unreachable: never = reply;
 			throw new Error(`Unhandled reply ${String(unreachable)}`);

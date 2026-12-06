@@ -1,52 +1,70 @@
-# SQL over the session files
+# Indexed SQL over session history
 
-`session_query` runs DuckDB SQL in the calling omp session's query process: an engine process outside omp, started by the session's first `session_query` call, holding an in-memory database that belongs to that session.
+`session_query` is the indexed DuckDB SQL & export companion to omp's native `archive` eval global. Stay on `archive.*` for finding sessions, full-text search, prompts, recaps, and simple `calls`/`grep`/`stats`/`transcript` views; escalate to `await tool.session_query({ ... })` inside the same eval cell for arbitrary SQL analytics, token/cost/latency metrics, active-branch semantic events, all-branch raw JSONL, persistent `main.*` tables, or Parquet/CSV/JSON export.
 
-## Schema `src`: this call's relations
+## Scope (mirrors `archive`)
 
-Built when the call starts from `from` / `sids` / `agents` and `tables`, dropped when it ends. Pass `from: "here"` (current project) or `from: "all"` (all projects), or explicit `sids: [...]`; omit both to query only `main.*` or `tables`. By default all transcripts are included; pass `agent_scope: "root_only"` to exclude subagents. `agent_scope` takes precedence over `agents` when both are provided. A SELECT whose parse tree names `src.<name>` — quotes, comments, whitespace and case included — builds exactly those relations. The call builds every relation when the parse tree names a table function (`query()`, `query_table()`, `pragma_table_info()`, …) or a `SHOW`/`DESCRIBE`/`SUMMARIZE`, when the statement is not a SELECT (`CREATE TABLE … AS`), when DuckDB cannot parse or serialize it, or when a stored view or macro definition mentions `src` or one of those run-time names. A view over `src` stops working after the call; keep results with `CREATE TABLE … AS`.
+- `project`: omitted → current project; `"*"` → every project; otherwise a project path (`~` and relative paths resolve against the session cwd).
+- `sids`: explicit session ids, unique id prefixes, or `.jsonl` file paths (directly accepts `id` or `file` returned by `archive`).
+- `subagents`: `true` by default; pass `false` to load root transcripts only.
+- `since` (inclusive) / `until` (exclusive): prune session files before indexing. Accepts ages (`"90m"`, `"36h"`, `"8d"`, `"2w"`), local calendar dates (`"2026-11-16"`), or ISO date-times.
+- When your SQL references only `main.*`, no sessions are scanned even if scope fields are omitted.
 
-- `src.files`(sid, agent, parent, file, bytes, modified): each transcript file read: the root (agent `""`) and, unless `agent_scope: "root_only"`, every subagent with the allocated id it ran under as `parent`.
-- `src.entries`(file, json, type, id, parent_id, t): every line of those files, read in place from disk when the query runs. `json` is the whole record (`json->>'$.message.role'`, `json_extract`, `unnest(json->'$.message.content')`); join to `src.files` on `file`. All branches, not only the active one. A line still being written fails the query.
-- `src.sessions`(sid, project, cwd, title, created, modified, status, assistant_turns, size, parent, url): each named session's metadata from the head and tail of its file. `parent` is the header's parentSession as written: a file path (forks, task children) or a session id (continuations), not a key. Finding sessions and prompt search live in omp's `archive` eval global.
-- `src.transcripts`(sid, agent, parent, title, created, parent_session, entries, on_branch, events, url): each transcript with its active-branch size.
-- `src.events`(sid, agent, seq, turn, t, kind, entry, block, line, call_id, tool, status, result_entry, text, data, url): the active branch in order, as `events.jsonl` serves it; `data` is the record as JSON without the field that went into `text` (its `text`, or its `source` when it has no `text`). A call joins to its result through `result_entry` within the same (sid, agent). Text over the sessions:// limits ends in `…[clipped: N chars total]`; `url` reads the entry in full.
+## Schema `src`: indexed relations for this call
+
+Built when the call starts and dropped when it ends. Transcripts are synced incrementally into a persistent ZSTD Parquet columnar index under omp's agent cache directory (keyed by file identity; cold past months compact automatically into monthly Parquet bundles), so `src.events` benefits from DuckDB column projection and row-group zone-map pruning across repeated queries. Only relations named by the SQL parse tree are built.
+
+- `src.files`(sid, agent, parent, project, file, bytes, modified): each transcript file in scope (root has `agent = ''`, subagents carry their parent agent id).
+- `src.sessions`(sid, project, cwd, title, created, modified, status, assistant_turns, size, parent, file, artifacts_dir, local_dir): root session metadata plus real disk paths (`file`, and `artifacts_dir` / `local_dir` when present so `eval` can `read(path)` historical artifacts or local files directly).
+- `src.transcripts`(sid, agent, parent, title, created, parent_session, file, entries, on_branch, events, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_total): active-branch size and aggregated token/cost totals per transcript, served directly from index metadata without scanning event rows.
+- `src.events`(sid, agent, seq, turn, t, kind, entry, block, line, call_id, tool, status, result_entry, dur_ms, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_total, text, data): active-branch events (`user`, `developer`, `thinking`, `say`, `call`, `irc_out`, `irc_in`, `dispatch`, `subresult`, `exec`, `marker`). Usage/cost columns are populated on the first emitted event of each assistant message so `SUM(cost_total)` and `SUM(input_tokens)` never double-count. Long text ends with `…[clipped: N chars total]`; join `src.entries` on `(file, id = entry)` via `src.files` when you need the unclipped raw JSONL line.
+- `src.entries`(file, json, type, id, parent_id, t): every raw JSONL line read in place from disk, across ALL branches (including `/rewind` abandoned branches and non-message entries). Join to `src.files` on `file`.
 - `src.<name>`: each `{ name, sids?, agent? }` entry in `tables` materialized from the corresponding transcript events.
 
 Each entry in `params.bindings` pairs `kind` with only its matching value field (omit all value fields for kinds without one), using unique `$key` names across the call; e.g. `params: { bindings: [{ key: "note", kind: "empty_text" }, { key: "missing", kind: "null" }, { key: "ok", kind: "boolean", boolean: false }, { key: "count", kind: "number", number: 0 }] }`.
 
 ## Schema `main`: results that last
 
-Tables, views and macros created without a schema (`CREATE TABLE hot AS SELECT …`) stay for the rest of this omp session and every later `session_query` call sees them. `/new`, resume, fork or ending the session end the query process and discard them; so does the process exiting on its own, which the call that meets it reports as `engine_exited`.
+Tables, views and macros created without a schema (`CREATE TABLE hot AS SELECT …`) persist across calls for the rest of this omp session in the session's dedicated query process (up to 4 GB RAM, spilling to a private temp dir). `/new`, resume, fork or ending the session closes the process; an unexpected exit reports `engine_exited`.
 
-The session's database holds at most 4 GB in memory. Past that, tables and the joins, sorts and aggregates of a query spill to a private temporary directory that is removed when the query process ends; a query that needs a single allocation larger than what is left fails with DuckDB's `Out of Memory Error`. That memory belongs to the query process, not to omp.
+## Result size & Export (`export_to`)
 
-## Result size
-
-A query without `export_to` returns rows as JSON objects, at most 1000 of them by default and within a character budget of 16 MiB. The budget counts each row's values without serializing the row: a string by its length, a number, boolean or null by its JSON text, and a list or struct by its values recursively. A row that would not fit the remaining budget is not returned, and `truncated` becomes `true`; every row that is returned is exactly the row the same query returns when it fits. `truncated` also reports a row that exists past the row cap.
-
-## Export (`export_to`)
-
-Setting `export_to: { path, format }` reads the whole query result and writes it with DuckDB COPY: `parquet`, `csv` (one header line) or `json` (one object per line). It writes the file from a separate engine that runs no caller SQL, so the export engine touches only the file you name (requires `write` approval). When the call is aborted while the caller's result is still being read, the call fails and no file is created; once that read has finished, COPY runs on the export engine outside the caller's signal, so it finishes and the call returns its row count even if the signal has aborted. An abort never leaves a partial file.
+- Without `export_to`, queries return at most 1000 rows by default within a 16 MiB character budget (`truncated: true` if cut).
+- Setting `export_to: { path, format }` writes the full single-`SELECT` result with DuckDB `COPY` (`parquet`, `csv`, or `json`) from an isolated writer engine to an absolute path outside the omp sessions and cache directories (requires `write` approval).
 
 ## What SQL may do
 
-- Admitted: SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, EXPLAIN. Several statements may run in one call (`CREATE TABLE t AS …; SELECT …`); the last one's result comes back. `params` bind a single statement only (named `$key` placeholders).
-- Refused: ATTACH, INSTALL, LOAD, SET, CALL, PRAGMAs that change settings, and other engine statements; COPY and EXPORT fail with DuckDB's `Permission Error`. File reads work only below the omp sessions directory (`read_json('<session file>', …)`); nothing can be written except via `export_to`.
+- Admitted: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `EXPLAIN`. Multi-statement scripts return the last statement's result (`params` binds single statements only).
+- Refused: `ATTACH`, `INSTALL`, `LOAD`, `SET`, `CALL`, `PRAGMA`, `COPY`, `EXPORT`. File reads are locked to omp's sessions directory and the Parquet index directory; no files can be written except via `export_to`.
 
 ```js
-const sids = ["019a"];
+const hits = await archive.search("rate limit", { project: "*", silent: true });
 const { details } = await tool.session_query({
-  sids,
+  sids: hits.map((h) => h.id),
   query: `
-    SELECT e.tool, count(*) calls, count(*) FILTER (WHERE e.status = 'error') errors
-    FROM src.events e JOIN src.files f USING (sid, agent)
-    WHERE e.kind = 'call' GROUP BY e.tool ORDER BY calls DESC
+    SELECT tool, count(*) AS calls,
+           count(*) FILTER (WHERE status = 'error') AS errors,
+           round(quantile_cont(dur_ms, 0.95)) AS p95_ms
+    FROM src.events
+    WHERE kind = 'call'
+    GROUP BY tool
+    ORDER BY calls DESC
   `,
 });
-await tool.session_query({ sids, query: "CREATE TABLE errors AS SELECT * FROM src.events WHERE status = 'error'" });
-await tool.session_query({
-  query: "SELECT * FROM errors",
-  export_to: { path: "/tmp/errors.parquet", format: "parquet" },
+
+const costByModel = await tool.session_query({
+  project: "*",
+  since: "30d",
+  query: `
+    SELECT model,
+           count(DISTINCT sid) AS sessions,
+           round(sum(cost_total), 4) AS usd,
+           sum(input_tokens) AS inp,
+           sum(cache_read_tokens) AS cache_read
+    FROM src.events
+    WHERE model IS NOT NULL
+    GROUP BY model
+    ORDER BY usd DESC
+  `,
 });
 ```

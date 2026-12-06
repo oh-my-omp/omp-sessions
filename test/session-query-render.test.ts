@@ -15,7 +15,7 @@ const noopLogger = {
 	error() {},
 } as unknown as ConstructorParameters<typeof QueryProcesses>[0];
 
-const tool = omompTool(sessionQueryTool(new QueryProcesses(noopLogger), noopLogger));
+const tool = omompTool(sessionQueryTool(new QueryProcesses(noopLogger)));
 
 const renderer: LegacyToolRenderer = {
 	renderCall: tool.renderCall?.bind(tool) as LegacyToolRenderer["renderCall"],
@@ -24,7 +24,7 @@ const renderer: LegacyToolRenderer = {
 };
 
 const state = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
-const args = { query: "SELECT sid, title, modified FROM src.sessions", from: "here" as const };
+const args = { query: "SELECT sid, title, modified FROM src.sessions", project: "*" };
 
 const previousLanguage = process.env[LANGUAGE_ENV];
 
@@ -95,7 +95,7 @@ describe("session_query card", () => {
 		expect(glyph?.kind).toBe("icon");
 		expect(glyph?.props()).toMatchObject({ name: "status.success", tone: "success" });
 		expect(label?.props()).toMatchObject({ spans: [{ t: "Session Query", s: "toolTitle strong" }] });
-		expect(summary?.props()).toMatchObject({ tone: "muted", spans: [{ t: `${args.query}  here` }], truncate: "end" });
+		expect(summary?.props()).toMatchObject({ tone: "muted", spans: [{ t: `${args.query}  *` }], truncate: "end" });
 		expect(
 			nodesIn(part)
 				.map((node) => node.kind)

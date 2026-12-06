@@ -1,37 +1,32 @@
-// The session_query tool: DuckDB SQL and export over this machine's omp
-// sessions, called directly or from eval (`(await tool.session_query({...})).details`).
-// Runs in the calling omp session's query process (decision §2, §3); when
-// `tables` specifies named event tables, those rows are fetched via `readRequest`.
-// Failures read `session_query <sql|export> failed: <kind>: <message>` (decision §15).
-import { closeSync, type Dirent, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { type ToolTopicDoc, toDocTopics } from "../../omomp-shared/internal-url.ts";
 import { omompTool, verbatim } from "../../omomp-shared/tool-entry.ts";
 import { engineContext } from "../engine/context.ts";
 import { EngineFailure, failureText } from "../engine/failure.ts";
-import type { Logger } from "../engine/frames.ts";
-import type { Context, Selection } from "../engine/protocol.ts";
+import type { Context, Selection, TableSpec } from "../engine/protocol.ts";
 import type { QueryOp, QueryProcesses } from "../engine/query.ts";
-import { readRequest } from "../engine/read.ts";
 import { type Details, queryDetails } from "./details.ts";
 import { renderSessionQueryCall, renderSessionQueryResult } from "./render.ts";
 
 export const TOOL = "session_query";
 
-const BUILTIN_SRC_TABLES = new Set(["files", "entries", "sessions", "transcripts", "events"]);
 const TABLE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const AGE_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
-const sid = z.string().min(1).describe("session id or unique id prefix");
+const sid = z.string().min(1).describe("session id, unique id prefix, or session .jsonl file path");
 const tableSpec = z
 	.object({
 		name: z
 			.string()
 			.regex(TABLE_NAME_RE, "table name must start with a letter or _ followed by up to 63 letters, digits, or _")
 			.describe("table name created under schema src"),
-		sids: z.array(sid).min(1).optional().describe("session ids or prefixes to materialize; defaults to the call's scope"),
+		sids: z.array(sid).min(1).optional().describe("session ids, prefixes, or file paths to materialize; defaults to the call's scope"),
 		agent: z.string().optional().describe("subagent id; omitted loads root transcript"),
 	})
 	.strict();
@@ -49,7 +44,7 @@ const sqlBinding = z
 
 const exportTo = z
 	.object({
-		path: z.string().min(1).describe("absolute file path outside the omp sessions directory"),
+		path: z.string().min(1).describe("absolute file path outside the omp sessions and cache directories"),
 		format: z.enum(["parquet", "csv", "json"]).describe("output file format"),
 	})
 	.strict()
@@ -58,13 +53,11 @@ const exportTo = z
 
 export const parameters = z.object({
 	query: z.string().min(1).describe("DuckDB SQL to run (last statement result returned; single SELECT for export_to)"),
-	from: z.enum(["here", "all"]).optional().describe("session scope when sids is omitted: 'here' (current project) or 'all'"),
-	sids: z.array(sid).min(1).optional().describe("explicit session ids or unique id prefixes to load into schema src"),
-	agents: z.array(z.string()).optional().describe("subagent transcript selection; a non-empty list includes subagents"),
-	agent_scope: z
-		.enum(["all", "root_only"])
-		.optional()
-		.describe("transcript scope; defaults to all, root_only excludes subagents and takes precedence over agents"),
+	project: z.string().min(1).optional().describe("project path, '*' for all projects, or omitted for the current project"),
+	sids: z.array(sid).min(1).optional().describe("explicit session ids, unique prefixes, or .jsonl paths (accepts archive ids/files)"),
+	subagents: z.boolean().optional().describe("include subagent transcripts; defaults to true"),
+	since: z.string().min(1).optional().describe("inclusive start time: age ('90m', '8d', '2w'), ISO date ('2026-11-16'), or ISO date-time"),
+	until: z.string().min(1).optional().describe("exclusive end time: same formats as since"),
 	tables: z.array(tableSpec).optional().describe("named event tables materialized into schema src"),
 	params: z
 		.object({
@@ -91,19 +84,18 @@ type SqlBinding =
 export type SessionQueryRequest = Omit<SessionQueryInput, "params"> & { params?: { bindings?: SqlBinding[] } };
 
 export const DESCRIPTION =
-	"Query OMP session history with DuckDB SQL (schema src, persistent main) or export to parquet/csv/json. Read help://session_query/sql before querying.";
+	"Indexed DuckDB SQL & Parquet/CSV/JSON export companion to `archive` (usage, cost, latency, all branches). Read help://session_query/sql first.";
 
 export function sessionQuerySqlTopic(): ToolTopicDoc {
 	return {
 		tool: TOOL,
 		topic: "sql",
-		title: "SQL over the session files",
-		when: "before querying or exporting with session_query: src relations, persistent main schema, and allowed SQL",
+		title: "Indexed SQL over session history",
+		when: "before querying or exporting with session_query: archive-aligned scope, Parquet-indexed src relations, usage/latency columns, persistent main schema, and allowed SQL",
 		body: () => readFileSync(new URL("./topics/sql.md", import.meta.url), "utf8").trim(),
 	};
 }
 
-/** Field-first text for a zod failure, e.g. `query: must be string`; the path names the field. */
 function issues(error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] }): string {
 	return error.issues
 		.map((issue) => {
@@ -115,6 +107,58 @@ function issues(error: { issues: readonly { path: readonly PropertyKey[]; messag
 
 function badRequest(message: string): EngineFailure {
 	return new EngineFailure("bad_request", message);
+}
+
+export function parseInstant(value: string, name: "since" | "until", now = Date.now()): number {
+	const text = value.trim();
+	const age = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(text);
+	if (age?.[1] && age[2]) {
+		const unit = AGE_UNIT_MS[age[2].toLowerCase()];
+		if (unit !== undefined) return now - Number(age[1]) * unit;
+	}
+	const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+	if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])).getTime();
+	const at = Date.parse(text);
+	if (Number.isNaN(at)) {
+		throw badRequest(`${name} must be an age like "8d", an ISO date, or an ISO date-time; got "${value}"`);
+	}
+	return at;
+}
+
+function resolveProjectPath(raw: string, cwd: string): string {
+	const trimmed = raw.trim();
+	if (trimmed === "~") return os.homedir();
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return path.join(os.homedir(), trimmed.slice(2));
+	return path.resolve(cwd, trimmed);
+}
+
+export function resolveSelection(request: SessionQueryRequest, context: Context, now = Date.now()): Selection | undefined {
+	if (
+		request.project === undefined &&
+		request.sids === undefined &&
+		request.subagents === undefined &&
+		request.since === undefined &&
+		request.until === undefined
+	) {
+		return undefined;
+	}
+	const sinceMs = request.since !== undefined ? parseInstant(request.since, "since", now) : undefined;
+	const untilMs = request.until !== undefined ? parseInstant(request.until, "until", now) : undefined;
+	if (sinceMs !== undefined && untilMs !== undefined && sinceMs >= untilMs) {
+		throw badRequest("since must be before until");
+	}
+	const selection: Selection = {};
+	if (request.sids !== undefined) {
+		selection.sids = request.sids;
+	} else if (request.project === "*") {
+		selection.allProjects = true;
+	} else if (request.project !== undefined) {
+		selection.dir = sessionDirForCwd(resolveProjectPath(request.project, context.cwd), context.sessionsDir);
+	}
+	if (request.subagents !== undefined) selection.subagents = request.subagents;
+	if (sinceMs !== undefined) selection.sinceMs = sinceMs;
+	if (untilMs !== undefined) selection.untilMs = untilMs;
+	return selection;
 }
 
 export function parseRequest(raw: unknown): SessionQueryRequest {
@@ -152,88 +196,6 @@ export function parseRequest(raw: unknown): SessionQueryRequest {
 	return { ...request, ...(params ? { params: { bindings: params } } : {}) };
 }
 
-function readHeaderSessionId(filePath: string): string | null {
-	let fd: number | undefined;
-	try {
-		fd = openSync(filePath, "r");
-		const buffer = Buffer.alloc(4096);
-		const bytes = readSync(fd, buffer, 0, buffer.length, 0);
-		if (bytes <= 0) return null;
-		const text = buffer.toString("utf8", 0, bytes);
-		const newline = text.indexOf("\n");
-		const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
-		if (!firstLine) return null;
-		const parsed = JSON.parse(firstLine) as { id?: unknown };
-		return typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : null;
-	} catch {
-		return null;
-	} finally {
-		if (fd !== undefined) closeSync(fd);
-	}
-}
-
-function extractSidFromFilename(name: string, fullPath: string): string | null {
-	const stamped = /_([0-9a-fA-F-]+)\.jsonl$/.exec(name);
-	if (stamped?.[1]) return stamped[1];
-	return readHeaderSessionId(fullPath);
-}
-
-function scanBucketSids(dir: string): string[] {
-	if (!existsSync(dir)) return [];
-	const seen = new Set<string>();
-	const sids: string[] = [];
-	let entries: Dirent[];
-	try {
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	const files = entries
-		.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
-		.map((entry) => entry.name)
-		.sort()
-		.reverse();
-	for (const name of files) {
-		const sidValue = extractSidFromFilename(name, path.join(dir, name));
-		if (sidValue && !seen.has(sidValue)) {
-			seen.add(sidValue);
-			sids.push(sidValue);
-		}
-	}
-	return sids;
-}
-
-function discoverScopeSids(scope: "here" | "all", context: Context): string[] {
-	if (scope === "here") {
-		return scanBucketSids(context.hereDir);
-	}
-	if (!existsSync(context.sessionsDir)) return [];
-	const seen = new Set<string>();
-	const sids: string[] = [];
-	let buckets: Dirent[];
-	try {
-		buckets = readdirSync(context.sessionsDir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	for (const bucket of buckets) {
-		if (!bucket.isDirectory()) continue;
-		for (const sidValue of scanBucketSids(path.join(context.sessionsDir, bucket.name))) {
-			if (!seen.has(sidValue)) {
-				seen.add(sidValue);
-				sids.push(sidValue);
-			}
-		}
-	}
-	return sids;
-}
-
-function resolveSelection(request: SessionQueryRequest, context: Context): Selection | undefined {
-	if (!request.sids && !request.from && request.agent_scope === undefined) return undefined;
-	const sids = request.sids ? request.sids : discoverScopeSids(request.from ?? "here", context);
-	return { sids, agents: request.agent_scope !== "root_only" };
-}
-
 function sqlBindings(bindings: SqlBinding[] | undefined): Record<string, string | number | boolean | null> | undefined {
 	if (!bindings) return undefined;
 	const result: Record<string, string | number | boolean | null> = {};
@@ -260,69 +222,25 @@ function sqlBindings(bindings: SqlBinding[] | undefined): Record<string, string 
 	return result;
 }
 
-async function materializeTables(
-	specs: NonNullable<SessionQueryRequest["tables"]>,
-	fallbackSids: readonly string[] | undefined,
-	context: Context,
-	signal: AbortSignal | undefined,
-	logger: Logger,
-): Promise<Record<string, Array<Record<string, unknown>>>> {
-	const out: Record<string, Array<Record<string, unknown>>> = {};
-	for (const spec of specs) {
-		if (BUILTIN_SRC_TABLES.has(spec.name)) {
-			throw badRequest(`tables.${spec.name}: src.${spec.name} is built from the named sessions; pick another name`);
-		}
-		if (Object.hasOwn(out, spec.name)) {
-			throw badRequest(`tables.${spec.name}: duplicate table name`);
-		}
-		const targetSids = spec.sids ?? fallbackSids;
-		if (!targetSids || targetSids.length === 0) {
-			throw badRequest(`tables.${spec.name}: provide sids on the table or a session scope`);
-		}
-		const rows: Array<Record<string, unknown>> = [];
-		for (const targetSid of targetSids) {
-			let offset = 0;
-			for (;;) {
-				const reply = await readRequest(
-					{
-						op: "events",
-						sid: targetSid,
-						...(spec.agent !== undefined ? { agent: spec.agent } : {}),
-						offset,
-						limit: 5000,
-					},
-					context,
-					signal,
-					logger,
-				);
-				if (reply.kind !== "page") {
-					throw new Error(`the engine answered events with a ${reply.kind} reply`);
-				}
-				rows.push(...reply.rows);
-				if (reply.next === null || reply.next <= offset) break;
-				offset = reply.next;
-			}
-		}
-		if (rows.length === 0) {
-			throw badRequest(`tables.${spec.name}: no matching events found`);
-		}
-		out[spec.name] = rows;
-	}
-	return out;
+function toTableSpecs(tables: SessionQueryRequest["tables"]): TableSpec[] | undefined {
+	if (!tables || tables.length === 0) return undefined;
+	return tables.map((spec) => ({
+		name: spec.name,
+		...(spec.sids !== undefined ? { sids: spec.sids } : {}),
+		...(spec.agent !== undefined ? { agent: spec.agent } : {}),
+	}));
 }
 
 async function run(
 	request: SessionQueryRequest,
 	processes: QueryProcesses,
-	logger: Logger,
 	ctx: ExtensionContext,
 	signal: AbortSignal | undefined,
 ): Promise<Details> {
 	const sessionId = ctx.sessionManager.getSessionId();
 	const context = engineContext(ctx.cwd, sessionId);
 	const from = resolveSelection(request, context);
-	const fallbackSids = from?.sids.length ? from.sids : sessionId ? [sessionId] : undefined;
-	const tables = request.tables ? await materializeTables(request.tables, fallbackSids, context, signal, logger) : undefined;
+	const tables = toTableSpecs(request.tables);
 	const params = sqlBindings(request.params?.bindings);
 	const op: QueryOp = request.export_to
 		? {
@@ -345,17 +263,8 @@ async function run(
 	return queryDetails(op.op, reply);
 }
 
-/** The most JSON text a direct call shows. */
 const SUMMARY_CHARS = 8192;
 
-/**
- * `JSON.stringify(value)` when it is at most `budget` chars, else null.
- * Serialization stops once the text passes the budget, so a large result is
- * never serialized whole; a string longer than what is left is not escaped.
- * The value is JSON data — strings, numbers, booleans, null, arrays, plain
- * objects, Dates — which is what `Details` holds; boxed primitives and a
- * `toJSON` returning undefined would not match `JSON.stringify` here.
- */
 export function jsonWithin(value: unknown, budget: number): string | null {
 	const parts: string[] = [];
 	let length = 0;
@@ -385,7 +294,6 @@ export function jsonWithin(value: unknown, budget: number): string | null {
 	return write(value) ? parts.join("") : null;
 }
 
-/** The text a direct (non-eval) call shows; eval cells read `details`. */
 function summary(isExport: boolean, result: Details): string {
 	return (
 		jsonWithin(result, SUMMARY_CHARS) ??
@@ -411,7 +319,6 @@ const exportApprovalProbe = omompTool({
 	},
 });
 
-/** Writing an export file needs write approval; SQL queries only read session files. */
 export function approval(args: unknown): "read" | "write" {
 	try {
 		return exportApprovalProbe.execute("approval", args) ? "write" : "read";
@@ -420,10 +327,8 @@ export function approval(args: unknown): "read" | "write" {
 	}
 }
 
-/** Query failures are expected (bad SQL, unknown session) and come back as tool errors, not log warnings. */
 export function sessionQueryTool(
 	processes: QueryProcesses,
-	logger: Logger,
 ): ToolDefinition<typeof parameters, Details> & { docTopics(): Record<string, string>; readonly mergeCallAndResult: boolean } {
 	return {
 		name: TOOL,
@@ -445,7 +350,7 @@ export function sessionQueryTool(
 			}
 			const opName = request.export_to ? "export" : "sql";
 			try {
-				const result = await run(request, processes, logger, ctx, signal);
+				const result = await run(request, processes, ctx, signal);
 				return { content: [{ type: "text", text: summary(Boolean(request.export_to), result) }], details: result };
 			} catch (error) {
 				return { content: [{ type: "text", text: `session_query ${opName} failed: ${failureText(error)}` }], isError: true };

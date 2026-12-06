@@ -1,121 +1,117 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type InternalUrl, InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { clearToolTopics, registerInternalScheme, registerToolTopics, resolveToolTopic } from "../omomp-shared/internal-url.ts";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import ompSessions from "../index.ts";
+import { clearToolTopics, registerToolTopics, resolveToolTopic } from "../omomp-shared/internal-url.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
+import { ARCHIVE_BRIDGE_CONTEXT, archiveBridgeResult } from "../src/archive-bridge.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
-import { routeSpecialRead, SessionUrlHandler } from "../src/handler.ts";
-import { approval, DESCRIPTION, parameters, parseRequest, sessionQuerySqlTopic, sessionQueryTool } from "../src/query/tool.ts";
-
-function fakeUrl(href: string): InternalUrl {
-	const parsed = new URL(href);
-	return {
-		href,
-		scheme: parsed.protocol.replace(/:$/, ""),
-		hostname: parsed.hostname,
-		rawHost: parsed.hostname,
-		pathname: parsed.pathname,
-		rawPathname: parsed.pathname,
-		search: parsed.search,
-		searchParams: parsed.searchParams,
-	} as unknown as InternalUrl;
-}
+import {
+	approval,
+	DESCRIPTION,
+	parameters,
+	parseInstant,
+	parseRequest,
+	resolveSelection,
+	sessionQuerySqlTopic,
+	sessionQueryTool,
+} from "../src/query/tool.ts";
 
 const noopLogger = {
 	debug() {},
 	info() {},
 	warn() {},
 	error() {},
-} as unknown as ConstructorParameters<typeof SessionUrlHandler>[0];
+} as unknown as ConstructorParameters<typeof QueryProcesses>[0];
 
 afterEach(() => {
 	clearToolTopics("omp-sessions");
 });
 
-describe("sessions:// /agents and /events routing", () => {
-	test("registers sessions:// beside omp's built-in session://", () => {
+describe("archive fusion and retired sessions:// scheme", () => {
+	test("extension does not register sessions:// and attaches help://eval/archive bridge", () => {
 		const router = InternalUrlRouter.instance();
-		const handler = new SessionUrlHandler(noopLogger);
-		expect(router.isBuiltin("session")).toBe(true);
-		expect(router.isBuiltin("sessions")).toBe(false);
-		expect(registerInternalScheme(router, "omp-sessions", handler)).toEqual({ kind: "registered" });
-		expect(router.getHandler("sessions")).toBe(handler);
-		expect(router.getHandler("session")).not.toBe(handler);
+		router.unregister("sessions");
+		const events: Record<string, (event: unknown) => unknown> = {};
+		const tools: string[] = [];
+		const fakePi = {
+			logger: noopLogger,
+			registerTool(tool: { name: string }) {
+				tools.push(tool.name);
+			},
+			on(event: string, handler: (event: unknown) => unknown) {
+				events[event] = handler;
+			},
+		};
+		ompSessions(fakePi as unknown as Parameters<typeof ompSessions>[0]);
+		expect(router.getHandler("sessions")).toBeUndefined();
+		expect(tools).toEqual(["session_query"]);
+		expect(typeof events.tool_result).toBe("function");
+		const hit = events.tool_result?.({
+			type: "tool_result",
+			toolName: "read",
+			input: { path: "help://eval/archive" },
+			isError: false,
+			content: [],
+		});
+		expect(hit).toEqual({ additionalContext: ARCHIVE_BRIDGE_CONTEXT });
 	});
 
-	test("routes sessions://<sid>/agents and sessions://here/agents", () => {
-		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents"), undefined)).toEqual({
-			op: "agents",
-			sid: "019a1234",
-		});
-		expect(routeSpecialRead(fakeUrl("sessions://here/agents"), { sessionId: "cur-sid" })).toEqual({
-			op: "agents",
-			sid: "cur-sid",
-		});
+	test("archiveBridgeResult triggers only on successful reads of help://eval/archive", () => {
 		expect(
-			routeSpecialRead(fakeUrl("sessions://here/agents"), {
-				sessionFile: "/tmp/2026-11-22T00-00-00Z_abc-def-123.jsonl",
+			archiveBridgeResult({
+				toolName: "read",
+				input: { path: "help://eval/archive" },
+				isError: false,
 			}),
-		).toEqual({
-			op: "agents",
-			sid: "abc-def-123",
-		});
-	});
-
-	test("routes sessions://<sid>/events and sessions://here/events with filters and paging", () => {
-		expect(routeSpecialRead(fakeUrl("sessions://019a1234/events?type=thinking&type=irc&agent=A1&limit=100&offset=20"), undefined)).toEqual({
-			op: "events",
-			sid: "019a1234",
-			type: "thinking,irc",
-			agent: "A1",
-			limit: 100,
-			offset: 20,
-		});
-		expect(routeSpecialRead(fakeUrl("sessions://here/events?limit=50"), { sessionId: "cur-sid" })).toEqual({
-			op: "events",
-			sid: "cur-sid",
-			limit: 50,
-		});
-	});
-
-	test("leaves standard routes and directory walks to the engine", () => {
-		expect(routeSpecialRead(fakeUrl("sessions://019a1234/timeline"), undefined)).toBeNull();
-		expect(routeSpecialRead(fakeUrl("sessions://here/2026-11-22/019a1234/timeline"), undefined)).toBeNull();
-		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents"), { skipDirectoryListing: true })).toBeNull();
-		expect(routeSpecialRead(fakeUrl("sessions://019a1234/agents/"), undefined)).toBeNull();
-	});
-
-	test("rejects invalid /agents and /events query parameters or missing active sessionId", () => {
-		expect(() => routeSpecialRead(fakeUrl("sessions://here/agents"), {})).toThrow(/sessionId/);
-		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/agents?limit=10"), undefined)).toThrow(/query/);
-		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/events?bad=1"), undefined)).toThrow(/unknown query parameter/);
-		expect(() => routeSpecialRead(fakeUrl("sessions://019a1234/events?limit=5001"), undefined)).toThrow(/1\.\.5000/);
-	});
-
-	test("promptDoc and url-grammar document /agents and /events", () => {
-		const handler = new SessionUrlHandler(noopLogger);
-		expect(handler.promptDoc()).toContain("/agents");
-		expect(handler.promptDoc()).toContain("/events");
-		const ref = handler.promptReference();
-		expect(ref).toContain("sessions://<id>/agents");
-		expect(ref).toContain("sessions://here/agents");
-		expect(ref).toContain("sessions://<id>/events");
-		expect(ref).toContain("sessions://here/events");
+		).toEqual({ additionalContext: ARCHIVE_BRIDGE_CONTEXT });
+		expect(
+			archiveBridgeResult({
+				toolName: "read",
+				input: { path: "help:/eval/archive:1-40" },
+				isError: false,
+			}),
+		).toEqual({ additionalContext: ARCHIVE_BRIDGE_CONTEXT });
+		expect(
+			archiveBridgeResult({
+				toolName: "read",
+				input: { path: "help://eval/archive" },
+				isError: true,
+			}),
+		).toBeUndefined();
+		expect(
+			archiveBridgeResult({
+				toolName: "read",
+				input: { path: "help://eval/browser" },
+				isError: false,
+			}),
+		).toBeUndefined();
+		expect(
+			archiveBridgeResult({
+				toolName: "eval",
+				input: { path: "help://eval/archive" },
+				isError: false,
+			}),
+		).toBeUndefined();
+		expect(ARCHIVE_BRIDGE_CONTEXT).toContain("tool.session_query");
+		expect(ARCHIVE_BRIDGE_CONTEXT).toContain("help://session_query/sql");
 	});
 });
 
-describe("session_query refactored schema and topic", () => {
-	test("description is <= 200 chars and points to help://session_query/sql", () => {
+describe("session_query archive-aligned schema and scoping", () => {
+	test("description is <= 200 chars, frames archive companion role, and points to help://session_query/sql", () => {
 		expect(DESCRIPTION.length).toBeLessThanOrEqual(200);
+		expect(DESCRIPTION).toContain("archive");
 		expect(DESCRIPTION).toContain("help://session_query/sql");
 	});
 
-	test("accepts native JSON tables, tagged params, scope, and export_to", () => {
+	test("accepts archive-aligned scope (project, sids, subagents, since, until), tables, tagged params, and export_to", () => {
 		const parsed = parseRequest({
 			query: "SELECT * FROM src.events WHERE kind = $kind",
-			from: "here",
-			sids: ["019a"],
-			agents: ["AgentA"],
-			agent_scope: "root_only",
+			project: "*",
+			sids: ["019a", "/tmp/sessions/2026-12-01T00-00-00-000Z_019b.jsonl"],
+			subagents: false,
+			since: "7d",
+			until: "2026-12-06",
 			tables: [{ name: "custom_events", sids: ["019a"], agent: "AgentA" }],
 			params: {
 				bindings: [
@@ -127,6 +123,10 @@ describe("session_query refactored schema and topic", () => {
 			},
 			export_to: { path: "/tmp/out.parquet", format: "parquet" },
 		});
+		expect(parsed.project).toBe("*");
+		expect(parsed.subagents).toBe(false);
+		expect(parsed.since).toBe("7d");
+		expect(parsed.until).toBe("2026-12-06");
 		expect(parsed.export_to).toEqual({ path: "/tmp/out.parquet", format: "parquet" });
 		expect(parsed.params).toEqual({
 			bindings: [
@@ -136,8 +136,40 @@ describe("session_query refactored schema and topic", () => {
 				{ key: "empty", kind: "null" },
 			],
 		});
-		expect(parsed.agent_scope).toBe("root_only");
 		expect(parsed.tables).toEqual([{ name: "custom_events", sids: ["019a"], agent: "AgentA" }]);
+	});
+
+	test("parseInstant matches archive time syntax for ages, local dates, and ISO timestamps", () => {
+		const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+		expect(parseInstant("90m", "since", now)).toBe(now - 90 * 60_000);
+		expect(parseInstant("24h", "since", now)).toBe(now - 24 * 3_600_000);
+		expect(parseInstant("7d", "since", now)).toBe(now - 7 * 86_400_000);
+		expect(parseInstant("2w", "since", now)).toBe(now - 2 * 604_800_000);
+		expect(parseInstant("2026-11-16", "since", now)).toBe(new Date(2026, 10, 16).getTime());
+		expect(parseInstant("2026-11-16T08:30:00Z", "until", now)).toBe(Date.UTC(2026, 10, 16, 8, 30, 0));
+		expect(() => parseInstant("not-a-date", "since", now)).toThrow(/since/);
+	});
+
+	test("resolveSelection maps project, sids, subagents, and time window onto Selection", () => {
+		const context = {
+			sessionsDir: "/tmp/omp-sessions-root",
+			hereDir: "/tmp/omp-sessions-root/--work--",
+			cacheDir: "/tmp/omp-cache",
+			cwd: "/work",
+		};
+		const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+		expect(resolveSelection(parseRequest({ query: "SELECT 1" }), context, now)).toBeUndefined();
+		expect(resolveSelection(parseRequest({ query: "SELECT 1", project: "*", subagents: false, since: "7d" }), context, now)).toEqual({
+			allProjects: true,
+			subagents: false,
+			sinceMs: now - 7 * 86_400_000,
+		});
+		const byPath = resolveSelection(parseRequest({ query: "SELECT 1", project: "/other/repo" }), context, now);
+		expect(byPath?.allProjects).toBeUndefined();
+		expect(byPath?.dir).toContain("/tmp/omp-sessions-root/");
+		expect(() =>
+			resolveSelection(parseRequest({ query: "SELECT 1", since: "2026-12-06T00:00:00Z", until: "2026-12-05T00:00:00Z" }), context, now),
+		).toThrow(/before/);
 	});
 
 	test("preserves explicit SQL NULL and empty-string bindings", () => {
@@ -174,7 +206,6 @@ describe("session_query refactored schema and topic", () => {
 		});
 		await tool.execute("probe", {
 			query: "SELECT $a, $b, $c, $d",
-			agents: [],
 			params: {
 				bindings: [
 					{ key: "a", kind: "null" },
@@ -198,7 +229,10 @@ describe("session_query refactored schema and topic", () => {
 		expect(() => parseRequest(received)).toThrow("kind text requires only text");
 	});
 
-	test("rejects legacy action field and stringified params/tables", () => {
+	test("rejects retired fields (from, agent_scope, agents, action) and stringified params/tables", () => {
+		expect(() => parseRequest({ query: "SELECT 1", from: "here" })).toThrow();
+		expect(() => parseRequest({ query: "SELECT 1", agent_scope: "root_only" })).toThrow();
+		expect(() => parseRequest({ query: "SELECT 1", agents: ["A"] })).toThrow();
 		expect(() => parseRequest({ action: "sql", query: "SELECT 1" })).toThrow();
 		expect(() => parseRequest({ query: "SELECT 1", params: '{"a":1}' })).toThrow();
 		expect(() => parseRequest({ query: "SELECT 1", tables: '{"t":[{"a":1}]}' })).toThrow();
@@ -223,9 +257,10 @@ describe("session_query refactored schema and topic", () => {
 		const resolved = resolveToolTopic("session_query", "sql");
 		expect(resolved).toBeDefined();
 		expect(resolved?.content).toContain("export_to");
-		expect(resolved?.content).not.toContain('action: "sql"');
-		expect(resolveToolTopic("session_query", "actions")).toBeUndefined();
-		const tool = sessionQueryTool(new QueryProcesses(noopLogger), noopLogger);
+		expect(resolved?.content).toContain("cost_total");
+		expect(resolved?.content).toContain("dur_ms");
+		expect(resolved?.content).not.toContain("sessions://");
+		const tool = sessionQueryTool(new QueryProcesses(noopLogger));
 		expect(tool.docTopics().sql).toContain("export_to");
 	});
 });

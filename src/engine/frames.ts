@@ -77,29 +77,6 @@ function exportFormat(value: unknown): ExportFormat {
 function reply(result: Record<string, unknown>): Reply {
 	const kind = result.kind;
 	switch (kind) {
-		case "resource":
-		case "directory":
-			return { kind, content: str(result.content, "content") };
-		case "entries":
-			return {
-				kind,
-				entries: objects(result.entries, "entries").map((entry) => {
-					if (typeof entry.dir !== "boolean") throw malformed("entries");
-					return { name: str(entry.name, "entries"), dir: entry.dir };
-				}),
-			};
-		case "located":
-			return { kind, file: result.file === null ? null : str(result.file, "file") };
-		case "rows":
-			return { kind, rows: objects(result.rows, "rows") };
-		case "page":
-			return {
-				kind,
-				rows: objects(result.rows, "rows"),
-				total: num(result.total, "total"),
-				offset: num(result.offset, "offset"),
-				next: result.next === null ? null : num(result.next, "next"),
-			};
 		case "sqlRows":
 			if (typeof result.truncated !== "boolean") throw malformed("truncated");
 			return { kind, columns: strings(result.columns, "columns"), rows: objects(result.rows, "rows"), truncated: result.truncated };
