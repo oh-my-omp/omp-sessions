@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-08
+
 ### Changed
 
 - Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@f01c91d.
