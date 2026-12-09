@@ -13,10 +13,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Request, Response } from "../src/engine/protocol.ts";
+import { BINARY as binary, cargoArgv, DEV_FEATURES, ROOT as root } from "./cargo.ts";
 
-const root = path.resolve(import.meta.dir, "..");
-const manifest = path.join(root, "engine", "Cargo.toml");
-const binary = `omp-sessions-engine${process.platform === "win32" ? ".exe" : ""}`;
 /** The generated protocol types the shell imports. */
 export const PROTOCOL_TS = path.join(root, "src", "engine", "protocol.ts");
 
@@ -29,21 +27,13 @@ function exitOnFailure(args: readonly string[], exitCode: number | null): void {
 	process.exit(exitCode ?? 1);
 }
 
-/** `cargo <subcommand> --manifest-path engine/Cargo.toml <rest>`: the path goes before a `--` that `rest` may carry. */
-function argv([subcommand = "", ...rest]: readonly string[]): string[] {
-	return ["cargo", subcommand, "--manifest-path", manifest, ...rest];
-}
-
 function cargo(args: readonly string[]): void {
-	const run = Bun.spawnSync(argv(args), { cwd: root, stdout: "inherit", stderr: "inherit" });
+	const run = Bun.spawnSync(cargoArgv(args), { cwd: root, stdout: "inherit", stderr: "inherit" });
 	exitOnFailure(args, run.exitCode);
 }
 
-/** The features of check, protocol and test: one set, so they share one build. */
-const DEV_FEATURES = ["--no-default-features", "--features", "prebuilt,ts"] as const;
-
 function cargoOutput(args: readonly string[]): string {
-	const run = Bun.spawnSync(argv(args), { cwd: root, stdout: "pipe", stderr: "inherit" });
+	const run = Bun.spawnSync(cargoArgv(args), { cwd: root, stdout: "pipe", stderr: "inherit" });
 	exitOnFailure(args, run.exitCode);
 	return run.stdout.toString();
 }
