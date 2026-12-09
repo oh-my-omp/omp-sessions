@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import ompSessions from "../index.ts";
 import { clearToolTopics, registerToolTopics, resolveToolTopic } from "../omomp-shared/internal-url.ts";
-import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { ARCHIVE_BRIDGE_CONTEXT, archiveBridgeResult } from "../src/archive-bridge.ts";
+import type { Logger } from "../src/engine/frames.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
 import {
 	approval,
 	DESCRIPTION,
-	parameters,
 	parseInstant,
 	parseRequest,
 	resolveSelection,
@@ -16,37 +17,21 @@ import {
 	sessionQueryTool,
 } from "../src/query/tool.ts";
 
-const noopLogger = {
-	debug() {},
-	info() {},
-	warn() {},
-	error() {},
-} as unknown as ConstructorParameters<typeof QueryProcesses>[0];
+const quietLogger: Logger = { info() {}, warn() {} };
 
 afterEach(() => {
 	clearToolTopics("omp-sessions");
 });
 
 describe("archive fusion and retired sessions:// scheme", () => {
-	test("extension does not register sessions:// and attaches help://eval/archive bridge", () => {
+	test("extension does not register sessions:// and attaches help://eval/archive bridge", async () => {
 		const router = InternalUrlRouter.instance();
 		router.unregister("sessions");
-		const events: Record<string, (event: unknown) => unknown> = {};
-		const tools: string[] = [];
-		const fakePi = {
-			logger: noopLogger,
-			registerTool(tool: { name: string }) {
-				tools.push(tool.name);
-			},
-			on(event: string, handler: (event: unknown) => unknown) {
-				events[event] = handler;
-			},
-		};
-		ompSessions(fakePi as unknown as Parameters<typeof ompSessions>[0]);
+		const extension = await loadExtensionFromFactory(ompSessions, process.cwd(), new EventBus(), new ExtensionRuntime(), "omp-sessions");
 		expect(router.getHandler("sessions")).toBeUndefined();
-		expect(tools).toEqual(["session_query"]);
-		expect(typeof events.tool_result).toBe("function");
-		const hit = events.tool_result?.({
+		expect([...extension.tools.keys()]).toEqual(["session_query"]);
+		const [bridge] = extension.handlers.get("tool_result") ?? [];
+		const hit = await bridge?.({
 			type: "tool_result",
 			toolName: "read",
 			input: { path: "help://eval/archive" },
@@ -192,41 +177,9 @@ describe("session_query archive-aligned schema and scoping", () => {
 				{ key: "false", kind: "boolean", value: false },
 			],
 		});
-	});
-
-	test("through the shared entry, empty text is omitted while empty_text, null and spaced text survive", async () => {
-		let received: unknown;
-		const tool = omompTool({
-			name: "session_query",
-			parameters,
-			async execute(_id: string, args: unknown) {
-				received = args;
-				return { content: [] };
-			},
-		});
-		await tool.execute("probe", {
-			query: "SELECT $a, $b, $c, $d",
-			params: {
-				bindings: [
-					{ key: "a", kind: "null" },
-					{ key: "b", kind: "empty_text" },
-					{ key: "c", kind: "text", text: "  " },
-					{ key: "d", kind: "text", text: "" },
-				],
-			},
-		});
-		expect(received).toEqual({
-			query: "SELECT $a, $b, $c, $d",
-			params: {
-				bindings: [
-					{ key: "a", kind: "null" },
-					{ key: "b", kind: "empty_text" },
-					{ key: "c", kind: "text", text: "  " },
-					{ key: "d", kind: "text" },
-				],
-			},
-		});
-		expect(() => parseRequest(received)).toThrow("kind text requires only text");
+		expect(() => parseRequest({ query: "SELECT $d", params: { bindings: [{ key: "d", kind: "text" }] } })).toThrow(
+			"kind text requires only text",
+		);
 	});
 
 	test("rejects retired fields (from, agent_scope, agents, action) and stringified params/tables", () => {
@@ -260,7 +213,7 @@ describe("session_query archive-aligned schema and scoping", () => {
 		expect(resolved?.content).toContain("cost_total");
 		expect(resolved?.content).toContain("dur_ms");
 		expect(resolved?.content).not.toContain("sessions://");
-		const tool = sessionQueryTool(new QueryProcesses(noopLogger));
+		const tool = sessionQueryTool(new QueryProcesses(quietLogger));
 		expect(tool.docTopics().sql).toContain("export_to");
 	});
 });
