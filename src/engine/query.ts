@@ -8,7 +8,9 @@ export type QueryOp = Extract<Op, { op: "sql" | "export" }>;
 
 const CLOSE_GRACE_MS = 5000;
 
-type Child = ptree.ChildProcess<"pipe">;
+export type EngineProcess = ptree.ChildProcess<"pipe">;
+
+export type SpawnEngine = () => Promise<EngineProcess>;
 
 interface Pending {
 	readonly resolve: (response: Response) => void;
@@ -21,7 +23,7 @@ function exitDescription(exitCode: number | null, signal: number | NodeJS.Signal
 	return "unknown status";
 }
 
-async function eachLine(stream: ReadableStream<Uint8Array>, line: (text: string) => void): Promise<void> {
+export async function eachLine(stream: ReadableStream<Uint8Array>, line: (text: string) => void): Promise<void> {
 	const decoder = new TextDecoder();
 	let buffered = "";
 	for await (const chunk of stream) {
@@ -38,13 +40,13 @@ async function eachLine(stream: ReadableStream<Uint8Array>, line: (text: string)
 }
 
 class QueryProcess {
-	readonly #child: Child;
+	readonly #child: EngineProcess;
 	readonly #pending = new Map<number, Pending>();
 	#nextId = 1;
 	#exited: EngineFailure | null = null;
 	readonly #closed: Promise<void>;
 
-	constructor(child: Child, logger: Logger) {
+	constructor(child: EngineProcess, logger: Logger) {
 		this.#child = child;
 		const stderr = child.stderr;
 		const logs = stderr === undefined ? Promise.resolve() : eachLine(stderr, (line) => forwardLog(logger, line));
@@ -58,7 +60,7 @@ class QueryProcess {
 		try {
 			response = parseResponse(line);
 		} catch (error) {
-			if (error instanceof EngineFailure) this.#failAll(error);
+			if (error instanceof EngineFailure) this.#abandon(error);
 			return;
 		}
 		const pending = this.#pending.get(response.id);
@@ -70,6 +72,12 @@ class QueryProcess {
 	#failAll(failure: EngineFailure): void {
 		for (const pending of this.#pending.values()) pending.reject(failure);
 		this.#pending.clear();
+	}
+
+	#abandon(failure: EngineFailure): void {
+		this.#exited ??= failure;
+		this.#failAll(failure);
+		this.#child.kill();
 	}
 
 	#exit(): void {
@@ -133,9 +141,9 @@ class QueryProcess {
 	}
 }
 
-async function start(logger: Logger): Promise<QueryProcess> {
+async function spawnReleasedEngine(): Promise<EngineProcess> {
 	const binary = await engineBinary(undefined);
-	return new QueryProcess(ptree.spawn([binary, "query"], { stdin: "pipe", stderr: "full" }), logger);
+	return ptree.spawn([binary, "query"], { stdin: "pipe", stderr: "full" });
 }
 
 interface Open {
@@ -145,16 +153,18 @@ interface Open {
 
 export class QueryProcesses {
 	readonly #logger: Logger;
+	readonly #spawn: SpawnEngine;
 	#open: Open | null = null;
 
-	constructor(logger: Logger) {
+	constructor(logger: Logger, spawn: SpawnEngine = spawnReleasedEngine) {
 		this.#logger = logger;
+		this.#spawn = spawn;
 	}
 
 	async call(sessionId: string, op: QueryOp, context: Context, signal: AbortSignal | undefined): Promise<Reply> {
 		if (this.#open?.sessionId !== sessionId) {
 			void this.close();
-			this.#open = { sessionId, process: start(this.#logger) };
+			this.#open = { sessionId, process: this.#spawn().then((child) => new QueryProcess(child, this.#logger)) };
 		}
 		const open = this.#open;
 		let process: QueryProcess;
