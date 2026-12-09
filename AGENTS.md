@@ -7,8 +7,10 @@ An omp plugin: the TypeScript shell in `index.ts` and `src/`, and the Rust engin
 | Command | What it runs |
 |---|---|
 | `bun run engine:build` | release build of this platform's engine into `engine/bin/omp-sessions-engine` (`.exe` on Windows) |
+| `bun run typecheck` | `tsc --noEmit` |
+| `bun run lint` | `biome check .` |
 | `bun run check` | Biome, `tsc`, `cargo clippy -D warnings`, and the protocol drift check |
-| `bun run test` | `bun test`, then `cargo test` |
+| `bun run test` | `bun test` (its engine boundary tests build the debug engine with the dev features of `check`, and drive it through `QueryProcesses`), then `cargo test` |
 | `bun scripts/engine.ts protocol` | regenerates `src/engine/protocol.ts` from `engine/src/protocol.rs` |
 | `bun scripts/engine.ts artifact <target> <dir>` | builds this machine's engine and writes it as `omp-sessions-engine-<target>` (`.exe` on Windows) into `<dir>`; `<target>` must be this machine's own platform |
 | `bun scripts/engine.ts plan` | prints `tag=v<version>` when the GitHub Release of `package.json`'s version exists without `digests.json`, and nothing otherwise |
