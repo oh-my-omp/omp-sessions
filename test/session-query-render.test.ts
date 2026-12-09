@@ -3,19 +3,15 @@ import { type LegacyToolRenderer, legacyParts, legacyView } from "@oh-my-pi/pi-c
 import { isUiNode, resolveChildren, setNativeRenderingForTest, type UiKind, type UiNode } from "@oh-my-pi/pi-tui";
 import { LANGUAGE_ENV } from "../omomp-shared/i18n.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
+import type { Logger } from "../src/engine/frames.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
 import { type Details, queryDetails, rowKeys } from "../src/query/details.ts";
 import { PREVIEW_ROWS } from "../src/query/render.ts";
 import { sessionQueryTool } from "../src/query/tool.ts";
 
-const noopLogger = {
-	debug() {},
-	info() {},
-	warn() {},
-	error() {},
-} as unknown as ConstructorParameters<typeof QueryProcesses>[0];
+const quietLogger: Logger = { info() {}, warn() {} };
 
-const tool = omompTool(sessionQueryTool(new QueryProcesses(noopLogger)));
+const tool = omompTool(sessionQueryTool(new QueryProcesses(quietLogger)));
 
 const renderer: LegacyToolRenderer = {
 	renderCall: tool.renderCall?.bind(tool) as LegacyToolRenderer["renderCall"],

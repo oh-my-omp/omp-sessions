@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { EngineFailure } from "./failure.ts";
 import { type Context, type ExportFormat, type Op, PROTOCOL, type Reply, type Request, type Response } from "./protocol.ts";
 
-export type Logger = ExtensionAPI["logger"];
+export type Logger = Pick<ExtensionAPI["logger"], "info" | "warn">;
 
 export function requestFrame(id: number, context: Context, op: Op): string {
 	const request: Request = { id, protocol: PROTOCOL, context, ...op };
