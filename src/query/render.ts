@@ -8,7 +8,9 @@ import { type ChangesDetails, type Details, type ExportedDetails, parseDetails, 
 import type { parameters } from "./tool.ts";
 
 type SessionQueryDefinition = ToolDefinition<typeof parameters, Details>;
-type SessionQueryResult = Parameters<NonNullable<SessionQueryDefinition["renderResult"]>>[0];
+type SessionQueryResult = Omit<Parameters<NonNullable<SessionQueryDefinition["renderResult"]>>[0], "details"> & {
+	readonly details?: unknown;
+};
 
 const shownArgs = z.object({
 	query: z.string().optional().catch(undefined),
