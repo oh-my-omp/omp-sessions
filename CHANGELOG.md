@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-10
+
 ### Fixed
 
 - A query process that writes a line that is not a protocol frame is now stopped after its pending `session_query` calls fail with `engine_exited`, so the next call starts a new engine instead of failing again on the same one
