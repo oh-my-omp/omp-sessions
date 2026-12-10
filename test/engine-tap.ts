@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 import { z } from "@oh-my-pi/omptype/zod";
 import { eachLine } from "../src/engine/query.ts";
 
-const TAPS = ["pass", "garbage", "schema", "drop-cancel"] as const;
+const TAPS = ["pass", "garbage", "schema", "drop-row", "cut", "drop-cancel"] as const;
 export type Tap = (typeof TAPS)[number];
 
 export const traceEntry = z.union([
@@ -14,6 +14,11 @@ export type TraceEntry = z.infer<typeof traceEntry>;
 
 const framed = z.object({ id: z.number() });
 const cancelFrame = z.object({ op: z.literal("cancel"), id: z.number() });
+const sqlRowsReply = z.object({
+	id: z.number(),
+	ok: z.literal(true),
+	result: z.object({ kind: z.literal("sqlRows"), columns: z.array(z.string()), rows: z.array(z.unknown()), truncated: z.boolean() }),
+});
 
 function frame(line: string): unknown {
 	try {
@@ -26,16 +31,24 @@ function frame(line: string): unknown {
 function sent(tap: Tap, line: string): string {
 	switch (tap) {
 		case "garbage":
-			return "engine-tap: this line is not a response frame";
+			return "engine-tap: this line is not a response frame\n";
 		case "schema":
-			return JSON.stringify({
+			return `${JSON.stringify({
 				id: framed.parse(frame(line)).id,
 				ok: true,
 				result: { kind: "sqlRows", columns: "text", rows: [], truncated: false },
-			});
+			})}\n`;
+		case "drop-row": {
+			const reply = sqlRowsReply.safeParse(frame(line));
+			if (!reply.success) return `${line}\n`;
+			const { result } = reply.data;
+			return `${JSON.stringify({ ...reply.data, result: { ...result, rows: result.rows.slice(0, -1) } })}\n`;
+		}
+		case "cut":
+			return line.slice(0, Math.floor(line.length / 2));
 		case "pass":
 		case "drop-cancel":
-			return line;
+			return `${line}\n`;
 		default: {
 			const unreachable: never = tap;
 			throw new Error(`unknown tap ${String(unreachable)}`);
@@ -58,7 +71,7 @@ async function serve(tap: Tap, trace: string, command: string[]): Promise<number
 	await eachLine(engine.stdout, (line) => {
 		const answer = sent(tap, line);
 		record({ dir: "out", line, sent: answer });
-		out.write(`${answer}\n`);
+		out.write(answer);
 		out.flush();
 	});
 	await out.end();

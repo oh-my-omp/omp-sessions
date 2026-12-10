@@ -8,7 +8,7 @@ import { type DevEngine, devEngine } from "../scripts/cargo.ts";
 import { EngineFailure } from "../src/engine/failure.ts";
 import type { Logger } from "../src/engine/frames.ts";
 import type { Context, Reply } from "../src/engine/protocol.ts";
-import { type EngineProcess, type QueryOp, QueryProcesses } from "../src/engine/query.ts";
+import { type EngineProcess, type QueryOp, QueryProcesses, type SpawnEngine } from "../src/engine/query.ts";
 import { type Tap, traceEntry } from "./engine-tap.ts";
 
 const TAP = path.join(import.meta.dir, "engine-tap.ts");
@@ -19,18 +19,10 @@ const USER_ROWS: QueryOp = { op: "sql", query: USER_TEXT, params: { kind: "user"
 const HEAVY: QueryOp = { op: "sql", query: "SELECT count(*) AS n FROM range(100000000000) AS t(i) WHERE hash(i) % 7 = 3" };
 const quietLogger: Logger = { info() {}, warn() {} };
 
-let engine: DevEngine;
-let root: string;
-let context: Context;
-let traceCount = 0;
-
-beforeAll(() => {
-	engine = devEngine();
-	root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-sessions-boundary-")));
+function oneProjectSessions(root: string): Context {
 	const sessionsDir = path.join(root, "sessions");
 	const hereDir = path.join(sessionsDir, "--work--");
 	mkdirSync(hereDir, { recursive: true });
-	mkdirSync(path.join(root, "exports"));
 	const entries = [
 		{ type: "session", version: 3, id: SID, timestamp: "2026-01-01T00:00:00.000Z", cwd: "/work" },
 		...QUESTIONS.map((text, index) => ({
@@ -42,7 +34,65 @@ beforeAll(() => {
 		})),
 	];
 	writeFileSync(path.join(hereDir, `2026-01-01T00-00-00-000Z_${SID}.jsonl`), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
-	context = { sessionsDir, hereDir, cacheDir: path.join(root, "cache"), cwd: "/work" };
+	return { sessionsDir, hereDir, cacheDir: path.join(root, "cache"), cwd: "/work" };
+}
+
+type StandIn<T> = { readonly kind: "stand-in"; readonly stand: T; readonly drift: readonly string[]; readonly backstop: string };
+type TraceBoundaries = {
+	readonly engine: StandIn<() => DevEngine>;
+	readonly sessions: StandIn<(root: string) => Context>;
+	readonly host: StandIn<(spawn: SpawnEngine) => QueryProcesses>;
+};
+
+const TRACE_BOUNDARIES = {
+	engine: {
+		kind: "stand-in",
+		stand: devEngine,
+		drift: [
+			"the released engine: index.ts runs the binary engineBinary finds in the package or downloads from the GitHub Release and checks against digests.json, a release build whose default feature bundles DuckDB with its json and parquet extensions; the trace runs cargo's debug build with --no-default-features --features prebuilt,ts on the downloaded libduckdb that DevEngine.env puts on the library path, so release-only linking, optimisation and timing, including how soon a cancel lands mid-scan, are not traced",
+			"the tap between QueryProcesses and the engine in the tap cases: QueryProcesses then spawns, writes to and kills the bun tap, which relays to its engine child, so the pid, exit status and signal it sees are the tap's; the SIGKILL and session-switch cases run the engine without a tap",
+			"win32: CI runs this file on ubuntu-latest and developers on macOS, so ptree's process-tree kill and the pipes on Windows are not traced",
+		],
+		backstop:
+			"`bun scripts/engine.ts smoke <binary>` answers one indexed query with a Release asset on that asset's own platform, run by hand (AGENTS.md); a real omp session_query on each platform (omp-maintenance e2e) before a release",
+	},
+	sessions: {
+		kind: "stand-in",
+		stand: oneProjectSessions,
+		drift: [
+			"omp appending to session files while the engine reads them: the fixture is written once before the first query, so an entry landing mid-index, a torn last line, a file growing between indexing and the query, and a file renamed or removed mid-scan never enter the trace",
+			"several omp processes, each with its own QueryProcesses and engine, indexing into the one cacheDir under omp's agent cache at the same time: each harness here keeps one live engine against a cache private to this file, so the per-process temporary files and renames in engine/src/index.rs never race another engine",
+			"a real sessions directory: many projects, thousands of sessions, subagent transcripts and artifact directories, large files and entry kinds beyond a v3 header and two user messages; index time, cache size and cold-month compaction at that scale are not traced",
+			"omp's directory layout: getSessionsDir, sessionDirForCwd and the cache root engineContext derives in src/engine/context.ts give way to a literal Context, so a change in omp's layout passes this trace",
+			"disk behaviour: a Windows sharing violation while omp holds a session file open, case-insensitive or symlinked session paths, a full disk and a read-only cacheDir",
+		],
+		backstop:
+			"the engine's cargo tests, which bun run test runs, cover an incomplete tail (scan.rs incomplete_tail_variants), a changed shard (index.rs shard_sync_caches_hits_and_invalidates_on_change) and cold-month compaction on single-writer fixtures; nothing runs two engines on one cache or queries while omp appends, so run session_query in a real omp session over the user's sessions while another omp session writes (omp-maintenance e2e) before a release",
+	},
+	host: {
+		kind: "stand-in",
+		stand: (spawn) => new QueryProcesses(quietLogger, spawn),
+		drift: [
+			"omp's session lifecycle: index.ts closes the engine on session_switch and session_shutdown; the trace switches session ids and calls close itself, so whether omp still emits those events, awaits the close, or exits on SIGINT or SIGHUP before the handler runs is not traced",
+			"omp's tool cancellation: the trace aborts through its own AbortController, not through Esc, a turn abort or a tool timeout reaching session_query's signal",
+			"parallel calls: the trace keeps at most one call in flight per engine, so two session_query calls in flight on one engine at once are not traced",
+			"pi.logger: engine stderr lines go to a logger that drops them, so how omp records the forwarded request log lines and panics is not traced",
+		],
+		backstop:
+			"test/session-routing-and-tool.test.ts loads index.ts through omp's loadExtensionFromFactory but fires no session event; in a real omp session, press Esc during a heavy session_query, then /new and quit, and check that no omp-sessions-engine process survives (omp-maintenance e2e) before a release",
+	},
+} satisfies TraceBoundaries;
+
+let engine: DevEngine;
+let root: string;
+let context: Context;
+let traceCount = 0;
+
+beforeAll(() => {
+	engine = TRACE_BOUNDARIES.engine.stand();
+	root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-sessions-boundary-")));
+	mkdirSync(path.join(root, "exports"));
+	context = TRACE_BOUNDARIES.sessions.stand(root);
 }, 900_000);
 
 afterAll(() => {
@@ -57,7 +107,7 @@ class Harness {
 
 	constructor(taps: readonly Tap[] = []) {
 		this.#taps = [...taps];
-		this.processes = new QueryProcesses(quietLogger, async () => this.#spawn());
+		this.processes = TRACE_BOUNDARIES.host.stand(async () => this.#spawn());
 	}
 
 	#spawn(): EngineProcess {
@@ -152,6 +202,12 @@ async function expectUserRows(processes: QueryProcesses, sessionId: string): Pro
 	expect(reply).toEqual({ kind: "sqlRows", columns: ["text"], rows: QUESTIONS.map((text) => ({ text })), truncated: false });
 }
 
+async function expectEngineExited(failing: Promise<EngineFailure>, what: string, fragment: string, ms = 10_000): Promise<void> {
+	const failed = await within(failing, ms, what);
+	expect(failed.kind).toBe("engine_exited");
+	expect(failed.message).toContain(fragment);
+}
+
 async function expectReaped(target: Pick<QueryProcesses, "close">, pids: readonly number[]): Promise<void> {
 	await within(target.close(), 10_000, "close");
 	expect(await until(() => pids.every((pid) => !alive(pid)), 2_000)).toBe(true);
@@ -237,12 +293,16 @@ describe("QueryProcesses ↔ omp-sessions-engine over NDJSON stdio", () => {
 	test("malformed reply frames fail the pending call as engine_exited without hanging, and the next call runs on a new engine", async () => {
 		const harness = new Harness(["garbage", "schema"]);
 		try {
-			const garbled = await within(failure(harness.processes.call("s1", USER_ROWS, context, undefined)), 10_000, "the garbled reply");
-			expect(garbled.kind).toBe("engine_exited");
-			expect(garbled.message).toContain("is not a response frame");
-			const mismatched = await within(failure(harness.processes.call("s1", USER_ROWS, context, undefined)), 10_000, "the mismatched reply");
-			expect(mismatched.kind).toBe("engine_exited");
-			expect(mismatched.message).toContain("columns does not match the protocol");
+			await expectEngineExited(
+				failure(harness.processes.call("s1", USER_ROWS, context, undefined)),
+				"the garbled reply",
+				"is not a response frame",
+			);
+			await expectEngineExited(
+				failure(harness.processes.call("s1", USER_ROWS, context, undefined)),
+				"the mismatched reply",
+				"columns does not match the protocol",
+			);
 			await expectUserRows(harness.processes, "s1");
 			const abandoned = [harness.pid(0), harness.pid(1), ...harness.traces.map((file) => wire(file).engine ?? -1)];
 			expect(await until(() => abandoned.every((pid) => pid > 0 && !alive(pid)), 3_000)).toBe(true);
@@ -298,10 +358,25 @@ describe("QueryProcesses ↔ omp-sessions-engine over NDJSON stdio", () => {
 });
 
 describe("tamper counterexamples: each boundary oracle turns red when its invariant is broken", () => {
-	test("reply frames corrupted on the wire turn the indexed-query oracle red", async () => {
-		const harness = new Harness(["schema"]);
+	test("a protocol-valid reply that lost a row on the wire turns the indexed-query oracle red", async () => {
+		const harness = new Harness(["drop-row"]);
 		try {
-			await expect(expectUserRows(harness.processes, "s1")).rejects.toThrow();
+			await expect(expectUserRows(harness.processes, "s1")).rejects.toThrow("toEqual");
+			const { answered } = wire(harness.trace(0));
+			expect(answered.map((frame) => frame.ok)).toEqual([true]);
+		} finally {
+			await harness.processes.close();
+		}
+	}, 60_000);
+
+	test("a reply frame cut short on a live wire turns the broken-frame oracle red at its deadline", async () => {
+		const harness = new Harness(["cut"]);
+		try {
+			const failing = failure(harness.processes.call("s1", USER_ROWS, context, undefined));
+			expect(await until(() => wire(harness.trace(0)).answered.length === 1, 20_000)).toBe(true);
+			await expect(expectEngineExited(failing, "the cut reply", "is not a response frame", 1_000)).rejects.toThrow(
+				"the cut reply did not settle within 1000 ms",
+			);
 		} finally {
 			await harness.processes.close();
 		}
