@@ -82,7 +82,7 @@ describe("session_query card", () => {
 		expect(glyph?.kind).toBe("icon");
 		expect(glyph?.props()).toMatchObject({ name: "status.success", tone: "success" });
 		expect(label?.props()).toMatchObject({ spans: [{ t: "Session Query", s: "toolTitle strong" }] });
-		expect(summary?.props()).toMatchObject({ tone: "muted", spans: [{ t: `${args.query}  *` }], truncate: "end" });
+		expect(summary?.props()).toMatchObject({ spans: [{ t: `${args.query}  *`, s: "muted" }], truncate: "end" });
 		expect(
 			nodesIn(drawing)
 				.map((node) => node.kind)
@@ -94,8 +94,8 @@ describe("session_query card", () => {
 		const total = PREVIEW_ROWS + 5;
 		const [collapsed] = ofKind(draw(rowsReply(total)), "table");
 		expect(collapsed?.props().rows).toHaveLength(PREVIEW_ROWS);
-		const notes = ofKind(draw(rowsReply(total)), "text").filter((node) => node.props().tone === "muted");
-		expect(notes.at(-1)?.props().spans).toEqual([{ t: "5 more rows" }]);
+		const notes = ofKind(draw(rowsReply(total)), "text").filter((node) => node.props().spans?.[0]?.s === "muted");
+		expect(notes.at(-1)?.props().spans).toEqual([{ t: "5 more rows", s: "muted" }]);
 		const [expanded] = ofKind(draw(rowsReply(total), { expanded: true }), "table");
 		expect(expanded?.props().rows).toHaveLength(total);
 	});
@@ -130,15 +130,15 @@ describe("session_query card", () => {
 		const parts = draw(undefined, { isError: true });
 		const [glyph] = ofKind(parts, "icon");
 		expect(glyph?.props()).toMatchObject({ name: "status.error", tone: "error" });
-		const errorText = ofKind(parts, "text").find((node) => node.props().tone === "error");
-		expect(errorText?.props().spans).toEqual([{ t: "session_query sql failed: bad_request: nope" }]);
+		const errorText = ofKind(parts, "text").find((node) => node.props().spans?.[0]?.s === "error");
+		expect(errorText?.props().spans).toEqual([{ t: "session_query sql failed: bad_request: nope", s: "error" }]);
 	});
 
 	test("before a result the terminal call part is the head row with a spinner; Tern draws nothing for the call", () => {
 		const exportArgs = { query: "SELECT 1", export_to: { path: "/tmp/x.json", format: "json" } };
 		const [head] = ofKind(renderSessionQueryCall(exportArgs), "row");
 		expect(head?.children().map((node) => node.kind)).toEqual(["spinner", "text", "text"]);
-		expect(head?.children()[2]?.props()).toMatchObject({ tone: "muted", spans: [{ t: "SELECT 1  → json /tmp/x.json" }] });
+		expect(head?.children()[2]?.props()).toMatchObject({ spans: [{ t: "SELECT 1  → json /tmp/x.json", s: "muted" }] });
 		setNativeRenderingForTest(true);
 		expect(renderSessionQueryCall(exportArgs)).toBeUndefined();
 	});
@@ -164,11 +164,11 @@ describe("session_query card", () => {
 			expect(head?.children().map((node) => node.kind)).toEqual(["spinner", "text", "text"]);
 			return ofKind(head, "text").at(-1)?.props().spans;
 		};
-		expect(summaryOf({ query: "SELECT 1", export_to: {} })).toEqual([{ t: "SELECT 1" }]);
-		expect(summaryOf({ query: "SELECT 1", export_to: { path: "/tmp/x" } })).toEqual([{ t: "SELECT 1  → /tmp/x" }]);
-		expect(summaryOf({ query: "SELECT 1", sids: [] })).toEqual([{ t: "SELECT 1" }]);
-		expect(summaryOf({ query: "SELECT 1", sids: ["01a", 7] })).toEqual([{ t: "SELECT 1" }]);
-		expect(summaryOf({})).toEqual([{ t: "" }]);
+		expect(summaryOf({ query: "SELECT 1", export_to: {} })).toEqual([{ t: "SELECT 1", s: "muted" }]);
+		expect(summaryOf({ query: "SELECT 1", export_to: { path: "/tmp/x" } })).toEqual([{ t: "SELECT 1  → /tmp/x", s: "muted" }]);
+		expect(summaryOf({ query: "SELECT 1", sids: [] })).toEqual([{ t: "SELECT 1", s: "muted" }]);
+		expect(summaryOf({ query: "SELECT 1", sids: ["01a", 7] })).toEqual([{ t: "SELECT 1", s: "muted" }]);
+		expect(summaryOf({})).toEqual([{ t: "", s: "muted" }]);
 	});
 
 	test("labels follow the language at render time", () => {
@@ -176,7 +176,7 @@ describe("session_query card", () => {
 		const parts = draw(rowsReply(0));
 		const [head] = ofKind(parts, "row");
 		expect(head?.children()[1]?.props()).toMatchObject({ spans: [{ t: "会话查询", s: "toolTitle strong" }] });
-		expect(ofKind(parts, "text").at(-1)?.props().spans).toEqual([{ t: "没有结果行" }]);
+		expect(ofKind(parts, "text").at(-1)?.props().spans).toEqual([{ t: "没有结果行", s: "muted" }]);
 		expect([parts].flat().every(isUiNode)).toBe(true);
 	});
 });
