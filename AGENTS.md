@@ -16,6 +16,7 @@ An omp plugin: the TypeScript shell in `index.ts` and `src/`, and the Rust engin
 | `bun scripts/engine.ts plan` | prints `tag=v<version>` when the GitHub Release of `package.json`'s version exists without `digests.json`, and nothing otherwise |
 | `bun scripts/engine.ts publish <tag> <dir>` | uploads the six engine assets in `<dir>` to Release `<tag>`, then the `digests.json` listing their sha256; uploads nothing when one is missing |
 | `bun scripts/engine.ts smoke <binary>` | has an engine binary answer one indexed `session_query` SQL query over a one-session fixture; run it by hand on a machine of the binary's platform, for example on an asset downloaded from a Release |
+| `bun ../shared/e2e.ts . --require-tern` | the `session_query` card UI E2E (`test/ui-e2e.suite.ts`) on omp's TUI and headless Tern, over fixture sessions it writes into each run's isolated agent directory; run `bun run engine:build` first (the suite refuses to start without `engine/bin/omp-sessions-engine`), with `omp` and `tern` on `PATH` and an `oh-my-omp/shared` checkout beside this one. Neither `check` nor `test` nor CI runs it |
 
 `.github/workflows/engine-assets.yml` runs `plan`, `artifact` and `publish` after each release (the `engine` job of `omomp-release.yml`). The shell downloads a missing engine binary from the Release of its own version and checks it against that Release's `digests.json`.
 
