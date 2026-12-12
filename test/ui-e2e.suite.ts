@@ -11,6 +11,7 @@ import {
 	type TuiCell,
 	type TuiScreen,
 	type TuiTextMatch,
+	tuiColorKey,
 	tuiStyleKey,
 	tuiStylesDiffer,
 	type UiE2eFixtureContext,
@@ -170,8 +171,13 @@ function only(screen: TuiScreen, needle: string): TuiTextMatch {
 	return match;
 }
 
-/** The head row of the card whose call ran `query`: status glyph, bold label and muted query summary on one line. */
-function tuiHead(screen: TuiScreen, query: string): { readonly row: number; readonly glyph: TuiCell } {
+/** The foreground colour of a match's dominant style: the plugin's span tokens set it, the host's card chrome does not. */
+function fg(match: TuiTextMatch): string {
+	return tuiColorKey(match.dominantStyle.fg);
+}
+
+/** The head row of the card whose call ran `query`: status glyph, bold label and query summary on one line. */
+function tuiHead(screen: TuiScreen, query: string): { readonly row: number; readonly glyph: TuiCell; readonly summary: TuiTextMatch } {
 	const labels = screen.findText(LABEL);
 	const summary = screen.findText(query).find((match) => labels.some((label) => label.row === match.row));
 	const label = labels.find((match) => match.row === summary?.row);
@@ -186,7 +192,7 @@ function tuiHead(screen: TuiScreen, query: string): { readonly row: number; read
 	);
 	const glyph = screen.rowAt(summary.row)?.cells.find((cell) => cell.col < label.col && cell.char.trim() !== "");
 	assert.ok(glyph !== undefined, `the ${JSON.stringify(query)} card has no status glyph before its label\n${screen.dumpAnnotated()}`);
-	return { row: summary.row, glyph };
+	return { row: summary.row, glyph, summary };
 }
 
 async function ternTexts(screen: TernScreen, selector: string): Promise<string[]> {
@@ -245,6 +251,13 @@ export default defineUiE2eSuite({
 					tuiStylesDiffer(turns.style, alpha.dominantStyle),
 					`number cell (${tuiStyleKey(turns.style)}) and text cell (${tuiStyleKey(alpha.dominantStyle)}) share a style`,
 				);
+				for (const head of [rowsHead, emptyHead, errorHead]) {
+					assert.notEqual(
+						fg(head.summary),
+						fg(alpha),
+						`the query summary ${JSON.stringify(head.summary.lineText.trim())} is not muted: it has the table cell's fg=${fg(alpha)}\n${screen.dumpAnnotated()}`,
+					);
+				}
 
 				const noRows = only(screen, NO_ROWS);
 				assert.ok(
@@ -263,11 +276,13 @@ export default defineUiE2eSuite({
 					tuiStyleKey(rowsHead.glyph.style),
 					"an empty result is a success: its glyph must match the rows card's",
 				);
-				const looks = [alpha, noRows, failure].map((match) => tuiStyleKey(match.dominantStyle));
+				// Foreground only: the host already paints the failed card's background, so a background-inclusive key
+				// would tell the error text apart from the table cell even when the plugin drew it in the body colour.
+				const colors = [alpha, noRows, failure].map(fg);
 				assert.equal(
-					new Set(looks).size,
-					looks.length,
-					`table cell, empty note and error text must each look different: ${looks.join(" | ")}\n${screen.dumpAnnotated()}`,
+					new Set(colors).size,
+					colors.length,
+					`table cell, empty note and error text must each have their own foreground: ${colors.join(" | ")}\n${screen.dumpAnnotated()}`,
 				);
 			},
 			async assertTern({ screen }) {
