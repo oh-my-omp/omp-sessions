@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-13
+
 ### Fixed
 
 - The `session_query` card's "No rows", "N more rows" and truncation notes are muted in the terminal and in Tern, and in the terminal its query summary is muted and a failed call's error text takes the error color; all of them used to take the plain text color
