@@ -90,7 +90,7 @@ function headRow(args: unknown, outcome: Outcome): JSXNode {
 		children: [
 			glyph(outcome),
 			node("text", { spans: [{ t: tr("Session Query", "会话查询"), s: "toolTitle strong" }], wrap: "none" }),
-			node("text", { tone: "muted", spans: [{ t: argsSummary(args) }], wrap: "none", truncate: "end" }),
+			node("text", { spans: [{ t: argsSummary(args), s: "muted" }], wrap: "none", truncate: "end" }),
 		],
 	});
 }
@@ -108,7 +108,7 @@ function columnId(index: number): string {
 }
 
 function note(text: string): JSXNode {
-	return node("text", { tone: "muted", spans: [{ t: text }], wrap: "word" });
+	return node("text", { spans: [{ t: text, s: "muted" }], wrap: "word" });
 }
 
 function rowsBody(details: RowsDetails, folded: boolean): JSXNode {
@@ -163,7 +163,7 @@ function detailsBody(raw: unknown, folded: boolean): JSXNode {
 
 function errorBody(result: SessionQueryResult): JSXNode {
 	const text = clean(result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")).trim();
-	return text === "" ? undefined : node("text", { tone: "error", spans: [{ t: text }], wrap: "word" });
+	return text === "" ? undefined : node("text", { spans: [{ t: text, s: "error" }], wrap: "word" });
 }
 
 export function renderSessionQueryCall(args: unknown): JSXNode | undefined {
