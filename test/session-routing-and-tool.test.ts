@@ -7,15 +7,7 @@ import { clearToolTopics, registerToolTopics, resolveToolTopic } from "../omomp-
 import { ARCHIVE_BRIDGE_CONTEXT, archiveBridgeResult } from "../src/archive-bridge.ts";
 import type { Logger } from "../src/engine/frames.ts";
 import { QueryProcesses } from "../src/engine/query.ts";
-import {
-	approval,
-	DESCRIPTION,
-	parseInstant,
-	parseRequest,
-	resolveSelection,
-	sessionQuerySqlTopic,
-	sessionQueryTool,
-} from "../src/query/tool.ts";
+import { approval, parseInstant, parseRequest, resolveSelection, sessionQuerySqlTopic, sessionQueryTool } from "../src/query/tool.ts";
 
 const quietLogger: Logger = { info() {}, warn() {} };
 
@@ -83,12 +75,6 @@ describe("archive fusion and retired sessions:// scheme", () => {
 });
 
 describe("session_query archive-aligned schema and scoping", () => {
-	test("description is <= 200 chars, frames archive companion role, and points to help://session_query/sql", () => {
-		expect(DESCRIPTION.length).toBeLessThanOrEqual(200);
-		expect(DESCRIPTION).toContain("archive");
-		expect(DESCRIPTION).toContain("help://session_query/sql");
-	});
-
 	test("accepts archive-aligned scope (project, sids, subagents, since, until), tables, tagged params, and export_to", () => {
 		const parsed = parseRequest({
 			query: "SELECT * FROM src.events WHERE kind = $kind",

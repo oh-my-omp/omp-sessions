@@ -83,8 +83,12 @@ type SqlBinding =
 
 export type SessionQueryRequest = Omit<SessionQueryInput, "params"> & { params?: { bindings?: SqlBinding[] } };
 
-export const DESCRIPTION =
-	"Indexed DuckDB SQL & Parquet/CSV/JSON export companion to `archive` (usage, cost, latency, all branches). Read help://session_query/sql first.";
+export const DESCRIPTION = [
+	"Query or export session history with indexed DuckDB SQL; the SQL companion to `archive`.",
+	"",
+	"Topics — read the one a call needs before making it:",
+	...[sessionQuerySqlTopic()].map((doc) => `- \`help://${doc.tool}/${doc.topic}\` — ${doc.when}`),
+].join("\n");
 
 export function sessionQuerySqlTopic(): ToolTopicDoc {
 	return {
