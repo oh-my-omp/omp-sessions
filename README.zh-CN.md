@@ -13,6 +13,7 @@
   - 查询进程 — 功能：每个 omp 会话独享一个查询进程，`main` schema 里创建的表、视图和宏在会话内持久复用（内存上限 4 GB，超出部分溢写私有临时目录并在退出时自动清理）；在 `session_switch`（`/new`、恢复、fork）、`session_shutdown` 或会话切换时结束，意外退出报 `engine_exited`。
   - SQL 安全边界与 `export_to` — 功能：拒绝 `COPY`、`EXPORT`、`ATTACH`、`INSTALL`、`LOAD`、`SET`、`PRAGMA`、`CALL` 等引擎/文件语句，SQL 仅允许读取会话目录与 Parquet 索引目录。传入 `export_to: { path, format }` 时由独立写入引擎将单条 `SELECT` 结果导出为 `parquet`/`csv`/`json`（路径必须在会话与缓存目录之外，触发 `write` 审批；纯查询触发 `read` 审批）。
   - 输出上限与工具卡 — 功能：直接调用仅在 JSON ≤ 8192 字符时输出文本；工具卡按 `details` 绘制表格（默认展示前 10 行，展开看全量）或键值行，工具标签跟随 omomp 语言（`Session Query` / `会话查询`）。
-  - `help://session_query/sql` — 功能：完整说明作用域、索引化 `src` 关系、token/耗时列、`tables`、带标签的 `params.bindings`、`main` 持久化、`export_to` 与允许的 SQL。
+  - 工具说明 — 功能：写给模型的正文少于 100 个字符，只说 `session_query` 的用途；后面的 topic 索引与 `docTopics()` 用同一个 `sessionQuerySqlTopic()` 生成，索引与 topic 始终一致；其余内容都在 topic 里。时机：`session_query` 启用时出现在系统提示的工具条目里。实例：`src/query/tool.ts` 的 `DESCRIPTION` 正文是 "Query or export session history with indexed DuckDB SQL; the SQL companion to `archive`."，索引行是 `` - `help://session_query/sql` — before querying or exporting with session_query: … ``。
+  - `help://session_query/sql` — 功能：完整说明作用域、索引化 `src` 关系、token/耗时列、`tables`、带标签的 `params.bindings`、`main` 持久化、`export_to` 与允许的 SQL。时机：用 `session_query` 查询或导出之前读。实例：`src/query/topics/sql.md`，经 `docTopics: toDocTopics([sessionQuerySqlTopic()])` 提供。
 - **引擎二进制**
   - 引擎二进制 — 功能：优先运行包内 `engine/bin/omp-sessions-engine`；缺失时在首次调用从对应版本 GitHub Release（`v<version>`）下载本平台资产并用 `digests.json` 校验 sha256。支持 `darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`win32-x64`、`win32-arm64`。不可用时返回 `engine_unavailable`（`unsupported_platform`、`not_built`、`download_failed`、`digest_mismatch`）。

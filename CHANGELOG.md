@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the session_query tool description to a short body that indexes the SQL help topic
+
 ## [0.6.3] - 2026-12-13
 
 ### Fixed
